@@ -211,7 +211,6 @@ function startEdit(item) {
     var chat = item.getAttribute("data-chat") === "1";
     setScope(chat);
     if (!chat) document.getElementById("send-method").value = item.getAttribute("data-send") || "-1";
-    setChatAlwaysVi(chat && item.getAttribute("data-alwaysvi") === "1");
 
     var card = document.querySelector(".input-card");
     if (card) card.classList.add("editing");
@@ -241,20 +240,12 @@ function onFormChanged() {
 // ===== "Tiếng Việt" scope: always / only inside the game's text boxes =====
 var LOL_EXE = "league of legends.exe";
 var chatOnlyScope = false;
-var chatAlwaysVi = false;
 
 function initScopeSwitch() {
     document.on("click", "#vi-scope .scope-opt", function (evt, opt) {
         var chat = opt.getAttribute("data-scope") === "1";
         if (chat === chatOnlyScope) return true;
         setScope(chat);
-        if (!chat) setChatAlwaysVi(false);
-        onFormChanged();
-        return true;
-    });
-    document.on("click", "#toggle-chat-always-vi", function () {
-        if (!chatOnlyScope) return true;
-        setChatAlwaysVi(!chatAlwaysVi);
         onFormChanged();
         return true;
     });
@@ -265,19 +256,9 @@ function initScopeSwitch() {
     setScope(false);
 }
 
-function setChatAlwaysVi(on) {
-    chatAlwaysVi = on;
-    var t = document.getElementById("toggle-chat-always-vi");
-    if (t) {
-        if (on) t.classList.add("checked");
-        else t.classList.remove("checked");
-    }
-}
-
-function scopeLabel(chatOnly, alwaysVi) {
+function scopeLabel(chatOnly) {
     var isEn = (typeof getLang === "function" && getLang() === "en");
     if (!chatOnly) return isEn ? "Always" : "Luôn bật";
-    if (alwaysVi) return isEn ? "Chat · always V" : "Ô chữ · luôn V";
     return isEn ? "Chat only" : "Chỉ ô chữ";
 }
 
@@ -289,12 +270,6 @@ function setScope(chatOnly) {
     });
     var hint = document.getElementById("vi-scope-hint");
     if (hint) hint.style.display = chatOnly ? "block" : "none";
-    // The sub-option only means something inside the game's text boxes.
-    var viRow = document.getElementById("row-chat-always-vi");
-    if (viRow) {
-        if (chatOnly) viRow.classList.remove("disabled");
-        else viRow.classList.add("disabled");
-    }
     // Outside the text boxes VKey already passes every key, so the old
     // "game mode" send method has nothing left to do: lock it to default.
     var send = document.getElementById("send-method");
@@ -333,7 +308,6 @@ function fillHiddenInputs(appName) {
     document.getElementById("val-send-method").value =
         chatOnlyScope ? "-1" : document.getElementById("send-method").value;
     document.getElementById("val-chat-only").value = chatOnlyScope ? "1" : "0";
-    document.getElementById("val-chat-always-vi").value = (chatOnlyScope && chatAlwaysVi) ? "1" : "0";
 }
 
 function onAddApp() {
@@ -398,7 +372,6 @@ function addAppToList(appName, inputMethod, encodingOverride, sendMethod, chatOn
     item.setAttribute("data-enc", String(encodingOverride === undefined || encodingOverride === null ? -1 : encodingOverride));
     item.setAttribute("data-send", String(sendMethod === undefined || sendMethod === null ? -1 : sendMethod));
     item.setAttribute("data-chat", chatOnly ? "1" : "0");
-    item.setAttribute("data-alwaysvi", "0");
 
     // App name column
     var nameSpan = document.createElement("span");
@@ -431,7 +404,7 @@ function addAppToList(appName, inputMethod, encodingOverride, sendMethod, chatOn
     // Vietnamese scope column
     var scopeSpan = document.createElement("span");
     scopeSpan.className = chatOnly ? "app-item-scope chat" : "app-item-scope";
-    scopeSpan.textContent = scopeLabel(!!chatOnly, false);
+    scopeSpan.textContent = scopeLabel(!!chatOnly);
     item.appendChild(scopeSpan);
 
     // Delete button (uses event delegation, no inline handler)
@@ -450,21 +423,20 @@ function addAppToList(appName, inputMethod, encodingOverride, sendMethod, chatOn
 
 // Called from C++ right after addAppToList for entries with chat_only = true
 // (Sciter's call_function takes at most four arguments).
-function setAppChatOnly(appName, alwaysVi) {
-    setAppScope(appName, true, alwaysVi);
+function setAppChatOnly(appName) {
+    setAppScope(appName, true);
 }
 
-function setAppScope(appName, chatOnly, alwaysVi) {
+function setAppScope(appName, chatOnly) {
     var item = findAppItem(appName);
     if (!item) return;
     item.setAttribute("data-chat", chatOnly ? "1" : "0");
-    item.setAttribute("data-alwaysvi", (chatOnly && alwaysVi) ? "1" : "0");
     var send = item.querySelector(".app-item-sendmethod");
     if (send) send.textContent = chatOnly ? "—" : getSendMethodLabel(item.getAttribute("data-send") || "-1");
     var scope = item.querySelector(".app-item-scope");
     if (scope) {
         scope.className = chatOnly ? "app-item-scope chat" : "app-item-scope";
-        scope.textContent = scopeLabel(!!chatOnly, !!alwaysVi);
+        scope.textContent = scopeLabel(!!chatOnly);
     }
 }
 
@@ -513,7 +485,6 @@ function clearInput() {
     if (sendSelect) sendSelect.value = "-1";
 
     setScope(false);
-    setChatAlwaysVi(false);
 }
 
 function forceRefresh(scrollToBottom) {

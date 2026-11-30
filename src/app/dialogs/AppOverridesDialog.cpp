@@ -13,7 +13,7 @@ AppOverridesDialog::AppOverridesDialog(HWND parent)
     : WindowPickerDialog({
         L"this://app/appoverrides/appoverrides.html",
         L"VKey - App Overrides",
-        480, 700, parent, false, 36, 40, true
+        480, 650, parent, false, 36, 40, true
     }) {
     entries_ = ConfigManager::LoadAppOverrides(ConfigManager::GetConfigPath());
     populateList();
@@ -64,16 +64,15 @@ bool AppOverridesDialog::handle_event(HELEMENT he, BEHAVIOR_EVENT_PARAMS& params
                         int8_t mth = static_cast<int8_t>(readInt("#val-input-method", -1));
                         int8_t snd = static_cast<int8_t>(readInt("#val-send-method", -1));
                         const bool chatOnly = readInt("#val-chat-only", 0) == 1;
-                        const bool alwaysVi = chatOnly && readInt("#val-chat-always-vi", 0) == 1;
                         if (chatOnly) snd = -1;
                         if (action == L"add-app")
-                            addEntry(appName, enc, mth, snd, chatOnly, alwaysVi);
+                            addEntry(appName, enc, mth, snd, chatOnly);
                         else
-                            updateEntry(appName, enc, mth, snd, chatOnly, alwaysVi);
+                            updateEntry(appName, enc, mth, snd, chatOnly);
                     }
                 } else if (action == L"add-preset-lol") {
                     // League of Legends: Vietnamese only while chat / shop search has focus.
-                    addEntry(L"League of Legends.exe", -1, -1, -1, true, false);
+                    addEntry(L"League of Legends.exe", -1, -1, -1, true);
                 } else if (action == L"delete-app") {
                     if (!appName.empty()) {
                         removeEntry(appName);
@@ -116,22 +115,20 @@ void AppOverridesDialog::populateList() {
             sciter::value(static_cast<int>(entry.encodingOverride)),
             sciter::value(static_cast<int>(entry.sendMethod)));
         if (entry.chatOnly) {
-            call_function("setAppChatOnly", sciter::value(name.c_str()),
-                          sciter::value(entry.chatAlwaysVietnamese));
+            call_function("setAppChatOnly", sciter::value(name.c_str()));
         }
     }
     call_function("forceRefresh");
 }
 
 void AppOverridesDialog::addEntry(const std::wstring& name, int8_t encoding, int8_t inputMethod,
-                                  int8_t sendMethod, bool chatOnly, bool chatAlwaysVietnamese) {
+                                  int8_t sendMethod, bool chatOnly) {
     std::wstring lower = ToLowerAscii(name);
     AppOverrideEntry entry;
     entry.encodingOverride = encoding;
     entry.inputMethod = inputMethod;
     entry.sendMethod = sendMethod;
     entry.chatOnly = chatOnly;
-    entry.chatAlwaysVietnamese = chatOnly && chatAlwaysVietnamese;
 
     bool isUpdate = (entries_.find(lower) != entries_.end());
     entries_[lower] = entry;
@@ -145,8 +142,7 @@ void AppOverridesDialog::addEntry(const std::wstring& name, int8_t encoding, int
         sciter::value(static_cast<int>(encoding)),
         sciter::value(static_cast<int>(sendMethod)));
     if (chatOnly) {
-        call_function("setAppChatOnly", sciter::value(lower.c_str()),
-                      sciter::value(entry.chatAlwaysVietnamese));
+        call_function("setAppChatOnly", sciter::value(lower.c_str()));
     }
     call_function("clearInput");
     call_function("forceRefresh", sciter::value(true));
@@ -157,7 +153,7 @@ void AppOverridesDialog::addEntry(const std::wstring& name, int8_t encoding, int
 // keep the row where it is and leave the form in edit mode (no clearInput,
 // no "added" toast). An unknown name (deleted meanwhile) is ignored.
 void AppOverridesDialog::updateEntry(const std::wstring& name, int8_t encoding, int8_t inputMethod,
-                                     int8_t sendMethod, bool chatOnly, bool chatAlwaysVietnamese) {
+                                     int8_t sendMethod, bool chatOnly) {
     std::wstring lower = ToLowerAscii(name);
     auto it = entries_.find(lower);
     if (it == entries_.end()) return;
@@ -167,15 +163,13 @@ void AppOverridesDialog::updateEntry(const std::wstring& name, int8_t encoding, 
     entry.inputMethod = inputMethod;
     entry.sendMethod = sendMethod;
     entry.chatOnly = chatOnly;
-    entry.chatAlwaysVietnamese = chatOnly && chatAlwaysVietnamese;
 
     call_function("updateAppInList",
         sciter::value(lower.c_str()),
         sciter::value(static_cast<int>(inputMethod)),
         sciter::value(static_cast<int>(encoding)),
         sciter::value(static_cast<int>(sendMethod)));
-    call_function("setAppScope", sciter::value(lower.c_str()), sciter::value(chatOnly),
-                  sciter::value(entry.chatAlwaysVietnamese));
+    call_function("setAppScope", sciter::value(lower.c_str()), sciter::value(chatOnly));
     persistAndSignal();
 }
 
