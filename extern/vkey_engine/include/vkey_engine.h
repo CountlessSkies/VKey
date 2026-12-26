@@ -131,7 +131,8 @@ size_t vkey_engine_peek_raw_utf16(const VKeyEngine *engine, uint16_t *buf, size_
  * edits it; otherwise every scalar is seeded literally (ADR-0013). Either way
  * peek_raw returns the seeded keys, not keys the user physically typed. Returns
  * true on success, false (leaving the engine reset) on invalid UTF-16 or
- * capacity overflow. */
+ * capacity overflow. Seeding starts from a reset, which also clears the
+ * preceding boundary: call vkey_engine_set_preceding_boundary() after seeding. */
 bool vkey_engine_seed_text_utf16(VKeyEngine *engine, const uint16_t *buf, size_t len);
 
 /* --- ABI v3: lexicon smart-restore -----------------------------------------
@@ -234,9 +235,12 @@ bool vkey_engine_set_spell_exclusions_utf16(const uint16_t *buf, size_t len);
 
 /* Whether a session owner should reopen a committed word before applying
  * `codepoint`. `raw` is the case-preserved physical-key snapshot captured at
- * commit time. Returns true when the key transforms the word or appends a
- * literal that keeps a live Vietnamese shape; false for invalid UTF-16,
- * invalid codepoints, capacity overflow, or an unrelated new-word key.
+ * commit time. Returns true when the word with the key is still a live
+ * Vietnamese shape, when the key works on the word's marks, or when the word
+ * has no vowel yet. Returns false for an empty word, invalid UTF-16, invalid
+ * codepoints, capacity overflow, a complete English word, or a key that starts
+ * a new word, including one that would only turn the word back into its
+ * physical keys (`mons` + `t`).
  * The engine and caller buffer are not mutated. */
 bool vkey_engine_should_replay_key_after_raw_utf16(const VKeyEngine *engine,
                                                     const uint16_t *raw,
@@ -291,20 +295,24 @@ bool vkey_engine_set_user_dictionary(
  * immediately preceding the caret mid-composition).
  *
  * For example, pass '.' when the active token immediately follows a dot boundary
- * without whitespace (e.g. "draw.io" or "schema.bans"). This disables Vietnamese
- * composition and spell correction for the entire token so identifier / domain
- * suffixes stay literal.
+ * without whitespace (e.g. "draw.io" or "TP.Hồ"). The boundary does not change
+ * composition: the token composes exactly as it would after a space
+ * ("TP.Hoof" -> "TP.Hồ"; a Telex suffix such as ".exe" is escaped by doubling
+ * the tone key, ".exxe"). A '.' boundary only disables commit-time spell
+ * correction for the token, so identifier / domain suffixes are not repaired
+ * into Vietnamese ("draw.io" is not corrected to "draw.oi").
  *
  * Host lifecycle contract:
  * - The host sets this boundary once before or when starting a new composition
  *   token based on the separator preceding the token start.
  * - The host MUST retain this boundary value throughout the entire composition
  *   of the token. Do NOT update or clear it per-caret as keystrokes are appended;
- *   clearing it mid-composition (e.g. after the first letter) causes subsequent
- *   keys like 's' in "bans" to compose as Vietnamese ("bán") instead of staying literal.
+ *   clearing it mid-composition (e.g. after the first letter) re-enables spell
+ *   correction for the token, so "draw.io" may commit as "draw.oi".
  * - The engine automatically resets this boundary to 0 when the composition ends
  *   via vkey_engine_commit_utf16(), vkey_engine_reset(), or
- *   vkey_engine_clear_context().
+ *   vkey_engine_clear_context(), and vkey_engine_seed_text_utf16() starts from
+ *   that reset, so set the boundary after seeding a reopened token.
  * - Pass 0 to clear explicitly (e.g. when the caret moves away from the boundary
  *   before a new composition begins). */
 void vkey_engine_set_preceding_boundary(VKeyEngine *engine, uint32_t codepoint);

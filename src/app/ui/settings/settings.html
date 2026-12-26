@@ -79,7 +79,7 @@
                 <!-- Input method: chips mirror the (hidden) select that C++ reads/writes -->
                 <div class="method-row">
                     <div class="method-chips" id="method-chips"></div>
-                    <button class="btn-info" id="btn-userdefined" style="display: none;" title="Cài đặt kiểu gõ">
+                    <button class="btn-info" id="btn-userdefined" style="display: none;" title="Cài đặt kiểu gõ" data-i18n-title="s.user_defined_setup">
                         <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 256 256">
                             <path
                                 d="M128,80a48,48,0,1,0,48,48A48.05,48.05,0,0,0,128,80Zm0,80a32,32,0,1,1,32-32A32,32,0,0,1,128,160Zm109.94-52.79a8,8,0,0,0-3.89-5.4l-29.83-17-.12-33.62a8,8,0,0,0-2.83-6.08,111.91,111.91,0,0,0-36.72-20.67,8,8,0,0,0-6.46.59L128,41.85,97.88,25a8,8,0,0,0-6.47-.6A112.1,112.1,0,0,0,54.73,45.15a8,8,0,0,0-2.83,6.07l-.15,33.65-29.83,17a8,8,0,0,0-3.89,5.4,106.47,106.47,0,0,0,0,41.56,8,8,0,0,0,3.89,5.4l29.83,17,.12,33.62a8,8,0,0,0,2.83,6.08,111.91,111.91,0,0,0,36.72,20.67,8,8,0,0,0,6.46-.59L128,214.15,158.12,231a7.91,7.91,0,0,0,3.9,1,8.09,8.09,0,0,0,2.57-.42,112.1,112.1,0,0,0,36.68-20.73,8,8,0,0,0,2.83-6.07l.15-33.65,29.83-17a8,8,0,0,0,3.89-5.4A106.47,106.47,0,0,0,237.94,107.21Zm-15,34.91-28.57,16.25a8,8,0,0,0-3,3c-.58,1-1.19,2.06-1.81,3.06a7.94,7.94,0,0,0-1.22,4.21l-.15,32.25a95.89,95.89,0,0,1-25.37,14.3L134,199.13a8,8,0,0,0-3.91-1h-.19c-1.21,0-2.43,0-3.64,0a8.08,8.08,0,0,0-4.1,1l-28.84,16.1A96,96,0,0,1,67.88,201l-.11-32.2a8,8,0,0,0-1.22-4.22c-.62-1-1.23-2-1.8-3.06a8.09,8.09,0,0,0-3-3.06l-28.6-16.29a90.49,90.49,0,0,1,0-28.26L61.67,97.63a8,8,0,0,0,3-3c.58-1,1.19-2.06,1.81-3.06a7.94,7.94,0,0,0,1.22-4.21l.15-32.25a95.89,95.89,0,0,1,25.37-14.3L122,56.87a8,8,0,0,0,4.1,1c1.21,0,2.43,0,3.64,0a8.08,8.08,0,0,0,4.1-1l28.84-16.1A96,96,0,0,1,188.12,55l.11,32.2a8,8,0,0,0,1.22,4.22c.62,1,1.23,2,1.8,3.06a8.09,8.09,0,0,0,3,3.06l28.6,16.29A90.49,90.49,0,0,1,222.9,142.12Z">
@@ -265,9 +265,9 @@
                                 </div>
                                 <div class="setting-row">
                                     <span class="row-icon ic-gray"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6H9l-5 6 5 6h11z"/><path d="m16 10-4 4M12 10l4 4"/></svg></span>
-                                    <span class="setting-label" data-i18n="s.suggest_keep_chars">BS giữ chữ khi có gợi ý</span>
+                                    <span class="setting-label" data-i18n="s.suggest_keep_chars">Không chèn ký tự mồi</span>
                                     <span class="info-icon"
-                                        title="Tắt chèn ký tự mồi (U+202F) khi biến đổi dấu hoặc tự khôi phục phím trên trình duyệt. Bật tùy chọn này nếu bị mất ký tự khi gõ trong ô Email, OTP hoặc số điện thoại ở chế độ Hook."
+                                        title="Chỉ áp dụng cho chế độ Hook. Không chèn ký tự mồi (U+202F) khi đặt dấu hoặc tự khôi phục phím trên trình duyệt. Bật nếu bị mất ký tự trong ô Email, OTP hoặc số điện thoại. Hạn chế: khi bật, đặt dấu trên thanh địa chỉ đang hiện gợi ý có thể sai (naa → naâ)."
                                         data-i18n-title="s.suggest_keep_chars_tooltip"></span>
                                     <div class="spacer" style="width: *"></div>
                                     <div class="toggle-switch-small" id="suggest-keep-chars">
@@ -286,9 +286,9 @@
                                     <span class="setting-label" data-i18n="s.spell_check">Kiểm tra chính tả</span>
                                     <div class="spacer" style="width: *"></div>
                                     <select class="setting-dropdown" id="spell-check-level">
-                                        <option value="0">Tắt</option>
-                                        <option value="1">Cơ bản</option>
-                                        <option value="2">Nâng cao</option>
+                                        <option value="0" data-i18n="s.spell_off">Tắt</option>
+                                        <option value="1" data-i18n="s.spell_standard">Cơ bản</option>
+                                        <option value="2" data-i18n="s.spell_advanced">Nâng cao</option>
                                     </select>
                                 </div>
                                 <div class="setting-row child-setting-row">
@@ -333,7 +333,7 @@
                                         title="Quản lý phím gắn với các chức năng: hủy từ đang gõ, bỏ qua gõ tắt, tạm tắt bộ gõ, chế độ game."
                                         data-i18n-title="s.hotkeys_tooltip"></span>
                                     <div class="spacer" style="width: *"></div>
-                                    <button class="btn-action" id="btn-hotkeys" data-i18n="s.hotkeys_btn">Cài đặt…</button>
+                                    <button class="btn-action" id="btn-hotkeys" data-i18n="s.hotkeys_open">Cài đặt…</button>
                                 </div>
                                 <div class="setting-row tooltip-up" id="row-tsf-apps">
                                     <span class="row-icon ic-orange"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="4" width="7" height="7" rx="2"/><rect x="13" y="4" width="7" height="7" rx="2"/><rect x="4" y="13" width="7" height="7" rx="2"/><rect x="13" y="13" width="7" height="7" rx="2"/></svg></span>
@@ -388,7 +388,7 @@
                                 <div class="setting-row child-setting-row">
                                     <span class="setting-label" data-i18n="s.macro_undo_backspace">Khôi phục từ gõ tắt khi nhấn Backspace</span>
                                     <span class="info-icon"
-                                        title="Sau khi bung nội dung gõ tắt, nhấn Backspace sẽ khôi phục lại từ gõ tắt ban đầu"
+                                        title="Sau khi bung, Backspace đầu tiên xoá dấu cách hoặc dấu câu vừa gõ; Backspace tiếp theo, ngay sau nội dung đã bung, khôi phục lại từ gõ tắt. Vẫn dùng được sau khi gõ thêm vài từ rồi xoá ngược về đó. Giữ Backspace thì không khôi phục, chỉ xoá như bình thường"
                                         data-i18n-title="s.macro_undo_backspace_tooltip"></span>
                                     <div class="spacer" style="width: *"></div>
                                     <div class="toggle-switch-small" id="macro-undo-backspace">
@@ -509,14 +509,16 @@
                                     <select class="setting-dropdown-small" id="startup-mode">
                                         <option value="0" data-i18n="s.startup_mode_v">Tiếng Việt</option>
                                         <option value="1" data-i18n="s.startup_mode_e">Tiếng Anh</option>
-                                        <option value="2" data-i18n="s.startup_mode_r">Ghi nhớ</option>
                                     </select>
                                 </div>
                                 <div class="setting-row child-setting-row">
                                     <span class="setting-label" data-i18n="s.startup_delay">Trì hoãn khởi động</span>
+                                    <span class="info-icon"
+                                        title="Trì hoãn một khoảng thời gian khi khởi động cùng Windows để tránh xung đột phím với các phần mềm khác. 0 giây = không trễ"
+                                        data-i18n-title="s.startup_delay_tooltip"></span>
                                     <div class="spacer" style="width: *"></div>
                                     <select class="setting-dropdown-small" id="startup-delay">
-                                        <option value="0" data-i18n="s.startup_delay_none">Không trễ (0s)</option>
+                                        <option value="0" data-i18n="s.startup_delay_none">0 giây</option>
                                         <option value="3" data-i18n="s.startup_delay_3s">3 giây</option>
                                         <option value="5" data-i18n="s.startup_delay_5s">5 giây</option>
                                         <option value="10" data-i18n="s.startup_delay_10s">10 giây</option>
@@ -607,7 +609,7 @@
                                 </div>
                                 <div class="setting-row">
                                     <span class="row-icon ic-pink"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4a8 8 0 1 0 0 16c1 0 1.5-.8 1.5-1.6 0-1.2-1-1.4-1-2.4 0-.8.6-1.5 1.5-1.5H17a3 3 0 0 0 3-3c0-4-3.6-7.5-8-7.5z"/></svg></span>
-                                    <span class="setting-label" data-i18n="s.icon_style">Tuỳ chỉnh icon</span>
+                                    <span class="setting-label" data-i18n="s.icon_and_color">Icon &amp; màu giao diện</span>
                                     <div class="spacer" style="width: *"></div>
                                     <button class="btn-action" id="btn-icon-settings" data-i18n="s.config">Cấu hình</button>
                                 </div>

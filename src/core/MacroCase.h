@@ -40,6 +40,12 @@ struct PlanInputs {
     bool wasFirstCharAutoCapped{false};    // First raw character was raised by sentence auto-caps
     wchar_t triggerChar;
     std::size_t clipboardThreshold;     // = HookEngine kMacroClipboardThreshold (200)
+    /// Visible host prefix already committed before `previousComposition` when
+    /// `macroCrossCommit` is true (e.g., `UndoMacro` shortcut or multi-word prefix).
+    std::wstring_view committedMacroText{};
+    /// Exact backspace count for `committedMacroText` (differs from size() only on
+    /// non-Unicode tables). When 0, defaults to `committedMacroText.size()`.
+    std::size_t committedMacroBsCount{0};
 };
 
 struct MacroPlan {
@@ -49,6 +55,7 @@ struct MacroPlan {
     std::wstring expansion;             // post auto-caps; \n escapes still literal
     bool useClipboard{false};
     std::wstring shortcut;              // Matched shortcut that was replaced (for undo)
+    bool replacesCompositionOnly{false}; // Cross-commit prefix ended at a separator and stays
 };
 
 /// Decide what (if anything) to expand. Pure function: no I/O, no globals.
@@ -56,9 +63,10 @@ struct MacroPlan {
 
 /// Unicode text already at the caret, excluding a not-yet-inserted trigger.
 /// Keep plan.shortcut intact: undo needs the complete matched spelling.
-[[nodiscard]] std::wstring_view ReplacementDocumentText(
+[[nodiscard]] std::wstring ReplacementDocumentText(
     const MacroPlan& plan, std::wstring_view previousComposition,
-    bool macroCrossCommit, wchar_t triggerChar) noexcept;
+    bool macroCrossCommit, wchar_t triggerChar,
+    std::wstring_view committedMacroText = {});
 
 /// Convert \n escapes into \r\n for clipboard paste. No other escapes processed.
 [[nodiscard]] std::wstring ExpandEscapesForClipboard(std::wstring_view expansion);
@@ -73,6 +81,20 @@ struct Segment {
 /// for non-Unicode code tables. Returns segments interleaved with returns.
 [[nodiscard]] std::vector<Segment> BuildSegments(std::wstring_view expansion,
                                                  CodeTable codeTable);
+
+/// How many characters of `text` to send in one injector call together with
+/// `bsCount` Backspaces, given the call's keystroke budget. Never splits a
+/// surrogate pair. Zero means the Backspaces alone fill the call.
+[[nodiscard]] constexpr std::size_t ReplaceBatchLength(
+    std::size_t bsCount, std::wstring_view text, std::size_t maxKeystrokes) noexcept {
+    if (bsCount >= maxKeystrokes) return 0;
+    std::size_t length = maxKeystrokes - bsCount;
+    if (length >= text.size()) return text.size();
+    const bool splitsSurrogatePair = length > 0
+        && text[length - 1] >= 0xD800 && text[length - 1] <= 0xDBFF;
+    if (splitsSurrogatePair) --length;
+    return length;
+}
 
 [[nodiscard]] bool IsCommitTrigger(uint32_t vkCode) noexcept;
 

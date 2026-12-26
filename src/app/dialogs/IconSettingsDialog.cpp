@@ -4,13 +4,18 @@
 #include "IconSettingsDialog.h"
 
 #include <algorithm>
+#include <iterator>
 #include <commdlg.h>
 #include <string>
 
 #include "core/Debug.h"
+#include "core/Strings.h"
 #include "core/config/ConfigManager.h"
+#include "core/UIConfig.h"
 #include "core/ipc/SharedConstants.h"
 #include "sciter/ScaleHelper.h"
+#include "sciter/SciterHelper.h"
+#include "system/DarkModeHelper.h"
 #include "sciter-x-dom.hpp"
 
 using namespace sciter::dom;
@@ -21,15 +26,28 @@ namespace {
 
 // First-frame sizes only; the window then follows its content
 // (fitContentHeight), including when the custom-colour row is toggled.
-constexpr int kBaseHeight = 349;
-constexpr int kCustomColorsHeight = 409;
+constexpr int kBaseHeight = 483;
+constexpr int kCustomColorsHeight = 543;
+
+constexpr size_t kCustomColorSlots = 16;
+
+// Move `color` to the front of the picker's custom-colour row (most recent
+// first), dropping the oldest entry or its own earlier slot.
+void RememberColor(COLORREF* slots, COLORREF color) noexcept {
+    size_t pos = kCustomColorSlots - 1;
+    for (size_t i = 0; i < kCustomColorSlots; ++i) {
+        if (slots[i] == color) { pos = i; break; }
+    }
+    for (size_t i = pos; i > 0; --i) slots[i] = slots[i - 1];
+    slots[0] = color;
+}
 
 SubDialogConfig MakeIconSettingsConfig(HWND parent) {
     const SystemConfig config = ConfigManager::LoadSystemConfigOrDefault();
     const bool custom = config.iconStyle == static_cast<uint8_t>(IconStyle::Custom);
     return {
         L"this://app/iconsettings/iconsettings.html",
-        L"VKey - Tùy chỉnh icon",
+        S(StringId::ICON_SETTINGS_WINDOW_TITLE),
         430, custom ? kCustomColorsHeight : kBaseHeight,
         parent, false, 36, 40, true,
         /*fitContentHeight=*/true
@@ -41,6 +59,9 @@ SubDialogConfig MakeIconSettingsConfig(HWND parent) {
 IconSettingsDialog::IconSettingsDialog(HWND parent)
     : SciterSubDialog(MakeIconSettingsConfig(parent))
     , systemConfig_(ConfigManager::LoadSystemConfigOrDefault()) {
+    const UIConfig uiConfig = ConfigManager::LoadUIConfigOrDefault();
+    accentColor_ = uiConfig.accentColor;
+    titleColor_ = uiConfig.titleColor;
     customColorsVisible_ =
         systemConfig_.iconStyle == static_cast<uint8_t>(IconStyle::Custom);
     populate();
@@ -140,11 +161,63 @@ void IconSettingsDialog::saveAndNotify(WPARAM iconChangeFlags) {
     }
 }
 
-void IconSettingsDialog::openColorPicker(bool forVietnamese) {
-    const COLORREF current = static_cast<COLORREF>(
-        forVietnamese ? systemConfig_.GetEffectiveColorV()
-                      : systemConfig_.GetEffectiveColorE());
-    static COLORREF customColors[16] = {};
+bool IconSettingsDialog::isDark() const {
+    return !systemConfig_.forceLightTheme && DarkModeHelper::IsWindowsDarkMode();
+}
+
+void IconSettingsDialog::setUiColor(ColorTarget target, uint32_t color) {
+    // [ui] is shared with SettingsDialog (opacity, pin, advanced panel), and
+    // SaveUIConfig() writes the whole table: merge onto a fresh snapshot.
+    UIConfig toSave = ConfigManager::LoadUIConfigOrDefault();
+    (target == ColorTarget::Title ? toSave.titleColor : toSave.accentColor) = color;
+    if (!ConfigManager::SaveUIConfig(ConfigManager::GetConfigPath(), toSave)) {
+        NEXTKEY_LOG(L"IconSettingsDialog: failed to save UI colour");
+        return;
+    }
+    accentColor_ = toSave.accentColor;
+    titleColor_ = toSave.titleColor;
+    NEXTKEY_LOG(L"IconSettingsDialog: saved UI colours accent=0x%06X title=0x%06X",
+                accentColor_, titleColor_);
+    SciterHelper::ApplyUiColors(get_hwnd(), accentColor_, titleColor_, isDark());
+
+    // Dialogs opened later read the colour from config; the control panel is
+    // the one window certain to be open now, so recolour it live.
+    if (HWND settingsWnd = FindWindowW(nullptr, L"VKey Settings")) {
+        PostMessageW(settingsWnd, WM_VKEY_ICON_SETTINGS_CHANGED, 0, 0);
+    }
+}
+
+void IconSettingsDialog::openColorPicker(ColorTarget target) {
+    COLORREF current = 0;
+    switch (target) {
+        case ColorTarget::IconV:
+            current = static_cast<COLORREF>(systemConfig_.GetEffectiveColorV());
+            break;
+        case ColorTarget::IconE:
+            current = static_cast<COLORREF>(systemConfig_.GetEffectiveColorE());
+            break;
+        case ColorTarget::Accent:
+            current = SciterHelper::EffectiveAccentColor(accentColor_, isDark());
+            break;
+        case ColorTarget::Title:
+            current = titleColor_ != 0 ? static_cast<COLORREF>(titleColor_)
+                                       : (isDark() ? RGB(255, 255, 255) : RGB(0, 0, 0));
+            break;
+    }
+    // ChooseColor's own "Add to Custom Colors" always overwrites the selected
+    // slot — the first one unless the user clicks another — so a second saved
+    // colour silently replaces the first (#286). Fill the row ourselves with
+    // the colours in use and every colour picked this session instead.
+    static COLORREF customColors[kCustomColorSlots] = {};
+    static bool customColorsSeeded = false;
+    if (!customColorsSeeded) {
+        std::fill(std::begin(customColors), std::end(customColors), RGB(255, 255, 255));
+        RememberColor(customColors, static_cast<COLORREF>(systemConfig_.GetEffectiveColorE()));
+        RememberColor(customColors, static_cast<COLORREF>(systemConfig_.GetEffectiveColorV()));
+        if (titleColor_ != 0) RememberColor(customColors, static_cast<COLORREF>(titleColor_));
+        if (accentColor_ != 0) RememberColor(customColors, static_cast<COLORREF>(accentColor_));
+        customColorsSeeded = true;
+    }
 
     CHOOSECOLORW picker{};
     picker.lStructSize = sizeof(picker);
@@ -153,12 +226,26 @@ void IconSettingsDialog::openColorPicker(bool forVietnamese) {
     picker.rgbResult = current;
     picker.Flags = CC_FULLOPEN | CC_RGBINIT;
 
-    if (!ChooseColorW(&picker)) return;
+    if (!ChooseColorW(&picker)) {
+        // 0 = the user cancelled; anything else is a dialog failure.
+        NEXTKEY_LOG(L"IconSettingsDialog: colour picker closed without a colour (target=%d, error=0x%lX)",
+                    static_cast<int>(target), CommDlgExtendedError());
+        return;
+    }
 
-    if (forVietnamese) {
-        systemConfig_.customColorV = static_cast<uint32_t>(picker.rgbResult);
+    const auto picked = static_cast<uint32_t>(picker.rgbResult);
+    RememberColor(customColors, picker.rgbResult);
+    NEXTKEY_LOG(L"IconSettingsDialog: picked colour target=%d rgb=(%d,%d,%d)",
+                static_cast<int>(target), GetRValue(picker.rgbResult),
+                GetGValue(picker.rgbResult), GetBValue(picker.rgbResult));
+    if (target == ColorTarget::Accent || target == ColorTarget::Title) {
+        setUiColor(target, picked);
+        return;
+    }
+    if (target == ColorTarget::IconV) {
+        systemConfig_.customColorV = picked;
     } else {
-        systemConfig_.customColorE = static_cast<uint32_t>(picker.rgbResult);
+        systemConfig_.customColorE = picked;
     }
     updateColorSwatches();
     saveAndNotify();
@@ -191,9 +278,17 @@ bool IconSettingsDialog::handle_event(HELEMENT he, BEHAVIOR_EVENT_PARAMS& params
         if (id == L"btn-close") {
             PostMessageW(get_hwnd(), WM_CLOSE, 0, 0);
         } else if (id == L"btn-color-v") {
-            openColorPicker(true);
+            openColorPicker(ColorTarget::IconV);
         } else if (id == L"btn-color-e") {
-            openColorPicker(false);
+            openColorPicker(ColorTarget::IconE);
+        } else if (id == L"btn-color-accent") {
+            openColorPicker(ColorTarget::Accent);
+        } else if (id == L"btn-reset-accent") {
+            setUiColor(ColorTarget::Accent, 0);
+        } else if (id == L"btn-color-title") {
+            openColorPicker(ColorTarget::Title);
+        } else if (id == L"btn-reset-title") {
+            setUiColor(ColorTarget::Title, 0);
         } else if (id == L"btn-reset-colors") {
             systemConfig_.customColorV = 0;
             systemConfig_.customColorE = 0;

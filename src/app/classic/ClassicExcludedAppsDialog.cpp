@@ -2,11 +2,14 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 #include "ClassicExcludedAppsDialog.h"
+#include "ClassicModal.h"
 #include "core/config/ConfigManager.h"
 #include "core/CrashLog.h"
 #include "app/helpers/AppHelpers.h"
+#include "app/helpers/ListImport.h"
 #include "app/helpers/ExcludedAppsStore.h"
 #include "core/PathUtil.h"
+#include "core/Strings.h"
 
 #include <windowsx.h>
 #include <algorithm>
@@ -36,14 +39,7 @@ bool ClassicExcludedAppsDialog::Show(HINSTANCE hInstance, HWND parent, bool forc
     ClassicExcludedAppsDialog dlg;
     if (!dlg.Init(hInstance, parent, forceLightTheme)) return false;
 
-    // Modal message loop
-    MSG msg{};
-    while (GetMessageW(&msg, nullptr, 0, 0)) {
-        if (!IsDialogMessageW(dlg.hwnd_, &msg)) {
-            TranslateMessage(&msg);
-            DispatchMessageW(&msg);
-        }
-    }
+    RunModalLoop(dlg.hwnd_, parent);
     return dlg.modified_;
 }
 
@@ -67,7 +63,7 @@ bool ClassicExcludedAppsDialog::Init(HINSTANCE hInstance, HWND parent, bool forc
     RegisterClassExW(&wc);
 
     DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU;
-    hwnd_ = CreateWindowExW(WS_EX_TOPMOST, kClassName, L"Khoá chế độ theo ứng dụng (E / V)",
+    hwnd_ = CreateWindowExW(WS_EX_TOPMOST, kClassName, Localized(L"Khoá chế độ theo ứng dụng (E / V)", L"Lock mode per app (E / V)"),
         style, CW_USEDEFAULT, CW_USEDEFAULT, 400, 300,
         parent, nullptr, hInstance, this);
     if (!hwnd_) return false;
@@ -124,21 +120,21 @@ void ClassicExcludedAppsDialog::CreateControls() {
     int modeColW = Dpi(56);
     LVCOLUMNW col{};
     col.mask = LVCF_TEXT | LVCF_WIDTH;
-    col.pszText = const_cast<wchar_t*>(L"Ứng dụng (tên .exe)");
+    col.pszText = const_cast<wchar_t*>(S(StringId::APP_LIST_COLUMN));
     col.cx = cw - Dpi(24) - modeColW;
     ListView_InsertColumn(listView_, 0, &col);
     LVCOLUMNW colMode{};
     colMode.mask = LVCF_TEXT | LVCF_WIDTH;
-    colMode.pszText = const_cast<wchar_t*>(L"Chế độ");
+    colMode.pszText = const_cast<wchar_t*>(Localized(L"Chế độ", L"Mode"));
     colMode.cx = modeColW;
     ListView_InsertColumn(listView_, 1, &colMode);
     y += listH + gap;
 
     // Row: combo running apps + mode selector + add from list + pick window
-    int modeW = Dpi(56);
-    int comboW = cw - modeW - Dpi(60 + 80) - gap * 3;
+    int modeW = Dpi(56), addW = Dpi(56), pickW = Dpi(90);
+    int comboW = cw - modeW - addW - pickW - gap * 3;
     comboRunning_ = CreateWindowExW(0, L"COMBOBOX", L"",
-        WS_CHILD | WS_VISIBLE | CBS_DROPDOWN | WS_VSCROLL | WS_TABSTOP,
+        WS_CHILD | WS_VISIBLE | CBS_DROPDOWN | CBS_AUTOHSCROLL | WS_VSCROLL | WS_TABSTOP,
         x, y, comboW, Dpi(200), hwnd_, reinterpret_cast<HMENU>(IDC_COMBO_RUNNING), hInstance_, nullptr);
 
     // Populate running apps
@@ -155,26 +151,26 @@ void ClassicExcludedAppsDialog::CreateControls() {
     ComboBox_AddString(comboMode_, L"V");   // index 1 = kModeV
     ComboBox_SetCurSel(comboMode_, kModeE);
 
-    btnAdd_ = CreateWindowExW(0, L"BUTTON", L"Thêm",
+    btnAdd_ = CreateWindowExW(0, L"BUTTON", S(StringId::BUTTON_ADD),
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
-        x + comboW + modeW + gap * 2, y, Dpi(60), btnH,
+        x + comboW + modeW + gap * 2, y, addW, btnH,
         hwnd_, reinterpret_cast<HMENU>(IDC_BTN_ADD), hInstance_, nullptr);
 
-    btnPick_ = CreateWindowExW(0, L"BUTTON", L"Chọn cửa sổ",
+    btnPick_ = CreateWindowExW(0, L"BUTTON", S(StringId::BUTTON_PICK_WINDOW),
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
-        x + comboW + modeW + Dpi(60) + gap * 3, y, Dpi(80), btnH,
+        x + comboW + modeW + addW + gap * 3, y, pickW, btnH,
         hwnd_, reinterpret_cast<HMENU>(IDC_BTN_PICK), hInstance_, nullptr);
     y += btnH + gap * 2;
 
     // Action buttons row
     int abw = (cw - gap * 2) / 3;
-    btnDelete_ = CreateWindowExW(0, L"BUTTON", L"Xoá",
+    btnDelete_ = CreateWindowExW(0, L"BUTTON", S(StringId::BUTTON_DELETE),
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
         x, y, abw, btnH, hwnd_, reinterpret_cast<HMENU>(IDC_BTN_DELETE), hInstance_, nullptr);
-    btnImport_ = CreateWindowExW(0, L"BUTTON", L"Nhập file",
+    btnImport_ = CreateWindowExW(0, L"BUTTON", S(StringId::BUTTON_IMPORT_FILE),
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
         x + abw + gap, y, abw, btnH, hwnd_, reinterpret_cast<HMENU>(IDC_BTN_IMPORT), hInstance_, nullptr);
-    btnExport_ = CreateWindowExW(0, L"BUTTON", L"Xuất file",
+    btnExport_ = CreateWindowExW(0, L"BUTTON", S(StringId::BUTTON_EXPORT_FILE),
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
         x + (abw + gap) * 2, y, abw, btnH, hwnd_, reinterpret_cast<HMENU>(IDC_BTN_EXPORT), hInstance_, nullptr);
     y += btnH + gap * 2;
@@ -198,16 +194,15 @@ void ClassicExcludedAppsDialog::PopulateList() {
 // ════════════════════════════════════════════════════════════
 
 void ClassicExcludedAppsDialog::AddApp(const std::wstring& name, int mode) {
-    if (name.empty()) return;
-
     // #209: normalize a pasted/typed full path to its exe basename (see
     // ClassicTsfAppsDialog) so native apps can be added by pasting their path.
-    std::wstring lower = ToLowerAscii(PathBasename(name));
+    std::wstring lower = ToLowerAscii(AppNameFromInput(name));
+    if (lower.empty()) return;
 
     // Block VKey itself.
     if (IsVKeyOwnExe(lower)) {
-        MessageBoxW(hwnd_, L"Không thể thêm VKey vào danh sách loại trừ.",
-            L"Lỗi", MB_ICONWARNING);
+        MessageBoxW(hwnd_, S(StringId::EXCLUDED_CANNOT_SELF), S(StringId::ERROR_TITLE),
+            MB_ICONWARNING);
         return;
     }
 
@@ -247,27 +242,13 @@ void ClassicExcludedAppsDialog::ToggleSelectedMode() {
 void ClassicExcludedAppsDialog::ImportFromFile() {
     auto path = OpenFileDialog(hwnd_,
         L"Text Files (*.txt)\0*.txt\0All Files\0*.*\0",
-        L"Nhập danh sách ứng dụng");
+        S(StringId::APP_LIST_IMPORT_TITLE));
     if (path.empty()) return;
 
-    // Ask replace or append
-    int choice = MessageBoxW(hwnd_,
-        L"Thay thế danh sách hiện tại hay thêm vào?",
-        L"Nhập file",
-        MB_YESNOCANCEL | MB_ICONQUESTION);
-    if (choice == IDCANCEL) return;
+    const ImportMode mode = AskImportMode(hwnd_);
+    if (mode == ImportMode::Cancel) return;
 
-    std::ifstream file(path);
-    if (!file.is_open()) {
-        MessageBoxW(hwnd_, L"Không thể mở file.", L"Lỗi", MB_ICONERROR);
-        return;
-    }
-
-    if (choice == IDYES) appList_.clear(); // Replace
-
-    ParseConfigLines(file, [&](const std::string& line) {
-        MergeTaggedAppLine(appList_, line);
-    });
+    if (!ImportListFile(hwnd_, path, mode, appList_, ImportTaggedApps)) return;
 
     std::sort(appList_.begin(), appList_.end(),
               [](const auto& a, const auto& b) { return a.first < b.first; });
@@ -278,12 +259,12 @@ void ClassicExcludedAppsDialog::ImportFromFile() {
 void ClassicExcludedAppsDialog::ExportToFile() {
     auto path = SaveFileDialog(hwnd_,
         L"Text Files (*.txt)\0*.txt\0",
-        L"Xuất danh sách ứng dụng", L"txt");
+        S(StringId::APP_LIST_EXPORT_TITLE), L"txt");
     if (path.empty()) return;
 
     std::ofstream file(path);
     if (!file.is_open()) {
-        MessageBoxW(hwnd_, L"Không thể tạo file.", L"Lỗi", MB_ICONERROR);
+        MessageBoxW(hwnd_, S(StringId::EXPORT_FILE_WRITE_FAILED), S(StringId::ERROR_TITLE), MB_ICONERROR);
         return;
     }
 
@@ -344,10 +325,8 @@ LRESULT CALLBACK ClassicExcludedAppsDialog::WndProc(HWND hwnd, UINT msg, WPARAM 
 
             switch (id) {
                 case IDC_BTN_ADD: {
-                    wchar_t buf[256] = {};
-                    GetWindowTextW(self->comboRunning_, buf, 256);
                     int mode = (ComboBox_GetCurSel(self->comboMode_) == kModeV) ? kModeV : kModeE;
-                    self->AddApp(buf, mode);
+                    self->AddApp(GetControlText(self->comboRunning_), mode);
                     SetWindowTextW(self->comboRunning_, L"");
                     SetFocus(self->comboRunning_);
                     return 0;
@@ -410,7 +389,6 @@ LRESULT CALLBACK ClassicExcludedAppsDialog::WndProc(HWND hwnd, UINT msg, WPARAM 
         case WM_DESTROY:
             self->theme_.Destroy();
             self->hwnd_ = nullptr;
-            PostQuitMessage(0);
             return 0;
     }
 

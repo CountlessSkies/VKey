@@ -32,9 +32,13 @@ protected:
         std::ofstream file("test_config.toml");
         file << content;
         file.close();
+        // The config cache compares time and size; two quick writes can share both.
+        writeTime_ += std::chrono::seconds(1);
+        std::filesystem::last_write_time(std::filesystem::path(testConfigPath_), writeTime_);
     }
     
     std::wstring testConfigPath_;
+    std::filesystem::file_time_type writeTime_ = std::filesystem::file_time_type::clock::now();
 };
 
 // Use an isolated directory so .tmp/.corrupt files cannot leak between tests.
@@ -449,6 +453,8 @@ TEST_F(ConfigManagerTest, SaveUIConfig_Basic) {
     config.showAdvanced = true;
     config.backgroundOpacity = 60;
     config.pinned = true;
+    config.accentColor = 0x6633FF;
+    config.titleColor = 0x00CCFF;
 
     EXPECT_TRUE(ConfigManager::SaveUIConfig(testConfigPath_, config));
 
@@ -458,6 +464,8 @@ TEST_F(ConfigManagerTest, SaveUIConfig_Basic) {
     EXPECT_TRUE(loaded->showAdvanced);
     EXPECT_EQ(loaded->backgroundOpacity, 60);
     EXPECT_TRUE(loaded->pinned);
+    EXPECT_EQ(loaded->accentColor, 0x6633FFu);
+    EXPECT_EQ(loaded->titleColor, 0x00CCFFu);
 }
 
 TEST_F(ConfigManagerTest, SaveUIConfig_PreservesOtherSections) {
@@ -957,6 +965,17 @@ wire_generation = 9876543210
     EXPECT_EQ(ConfigManager::LoadWireGeneration(testConfigPath_), 9876543211ULL);
 }
 
+// "Remember" (2) is no longer offered; it always started in Vietnamese.
+TEST_F(ConfigManagerTest, SystemConfig_StartupModeKeepsOnlyEnglishAndVietnamese) {
+    const std::pair<const char*, int> modes[] = {{"0", 0}, {"1", 1}, {"2", 0}, {"-1", 0}, {"257", 0}};
+    for (const auto& [stored, expected] : modes) {
+        WriteTestConfig(std::string("[system]\nstartup_mode = ") + stored + "\n");
+        const auto config = ConfigManager::LoadSystemConfig(testConfigPath_);
+        ASSERT_TRUE(config.has_value());
+        EXPECT_EQ(config->startupMode, expected) << stored;
+    }
+}
+
 TEST_F(ConfigManagerTest, SystemConfig_StartupDelayDefault) {
     WriteTestConfig(R"(
 [system]
@@ -998,6 +1017,32 @@ startup_delay = -5
     config = ConfigManager::LoadSystemConfig(testConfigPath_);
     ASSERT_TRUE(config.has_value());
     EXPECT_EQ(config->startupDelay, 0);
+}
+
+TEST_F(ConfigDurabilityTest, KeyMapImportRejectsFilesWithoutKeys) {
+    const std::pair<const char*, const char*> files[] = {
+        {"empty", ""},
+        {"comment", "# keymap\n"},
+        {"other", "title = \"not a keymap\"\n[input]\nmethod = \"telex\"\n"},
+        {"broken", "s = \n"},
+    };
+    for (const auto& [name, content] : files) {
+        const std::wstring path = (dir_ / name).wstring();
+        Write(path, content);
+        TypingConfig config;
+        config.customKeyMap['s'] = TypingAction::ToneAcute;
+        EXPECT_FALSE(ConfigManager::ImportCustomKeyMap(path, config)) << name;
+        EXPECT_EQ(config.customKeyMap['s'], TypingAction::ToneAcute) << name;
+    }
+
+    TypingConfig exported;
+    exported.customKeyMap['q'] = TypingAction::ToneAcute;
+    const std::wstring path = (dir_ / "real").wstring();
+    ASSERT_TRUE(ConfigManager::ExportCustomKeyMap(path, exported));
+    TypingConfig config;
+    config.customKeyMap['s'] = TypingAction::ToneAcute;
+    EXPECT_TRUE(ConfigManager::ImportCustomKeyMap(path, config));
+    EXPECT_EQ(config.customKeyMap, exported.customKeyMap);
 }
 
 }  // namespace

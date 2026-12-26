@@ -5,6 +5,8 @@
 #include "DialogUtils.h"
 #include "core/config/ConfigManager.h"
 #include "helpers/AppHelpers.h"
+#include "app/helpers/ListImport.h"
+#include "helpers/ExcludedAppsStore.h"
 #include "core/Strings.h"
 #include "core/WinStrings.h"
 #include "core/PathUtil.h"
@@ -74,7 +76,7 @@ bool TsfAppsDialog::handle_event(HELEMENT he, BEHAVIOR_EVENT_PARAMS& params) {
                     // the path to its basename (#109 follow-up: add native apps).
                     std::wstring picked = ShowOpenFileDialogW(
                         get_hwnd(),
-                        L"Ứng dụng (*.exe)\0*.exe\0Tất cả (*.*)\0*.*\0",
+                        S(StringId::APP_FILE_FILTER),
                         L"exe");
                     if (!picked.empty()) addApp(picked);
                 } else if (action == L"delete") {
@@ -108,7 +110,7 @@ bool TsfAppsDialog::handle_event(HELEMENT he, BEHAVIOR_EVENT_PARAMS& params) {
 
 void TsfAppsDialog::onWindowPicked(const std::wstring& exeName) {
     if (exeName == L"vkey.exe") {
-        MessageBoxW(get_hwnd(), L"Không thể thêm VKey vào danh sách.",
+        MessageBoxW(get_hwnd(), S(StringId::TSF_CANNOT_SELF),
                     L"VKey", MB_OK | MB_ICONWARNING);
     } else {
         addApp(exeName);
@@ -127,7 +129,8 @@ void TsfAppsDialog::addApp(const std::wstring& name) {
     // Match key is the exe basename (the classifier compares cls->exeName). A
     // browsed/typed full path ("C:\\Windows\\System32\\Taskmgr.exe") must be
     // reduced to its basename or it would never match. No-op for a plain name.
-    std::wstring lower = ToLowerAscii(PathBasename(name));
+    std::wstring lower = ToLowerAscii(AppNameFromInput(name));
+    if (lower.empty()) return;
 
     // Never add VKey to its own TSF list — covers every path (manual, browse,
     // window-picker, import). The picker also shows a message; skip silently here
@@ -163,29 +166,10 @@ void TsfAppsDialog::importApps() {
     );
     if (path.empty()) return;
 
-    int msgboxID = MessageBoxW(
-        get_hwnd(),
-        L"B\u1EA1n c\u00F3 mu\u1ED1n gi\u1EEF l\u1EA1i danh s\u00E1ch hi\u1EC7n t\u1EA1i kh\u00F4ng?",
-        L"Danh s\u00E1ch TSF",
-        MB_ICONEXCLAMATION | MB_YESNO
-    );
+    const ImportMode mode = AskImportMode(get_hwnd());
+    if (mode == ImportMode::Cancel) return;
 
-    bool append = (msgboxID == IDYES);
-
-    std::ifstream infile(path);
-    if (!infile.is_open()) return;
-
-    if (!append) {
-        appList_.clear();
-    }
-
-    ParseConfigLines(infile, [&](const std::string& line) {
-        std::wstring wName = ToLowerAscii(Utf8ToWide(line));
-        if (wName.empty()) return;
-        if (std::find(appList_.begin(), appList_.end(), wName) == appList_.end()) {
-            appList_.push_back(wName);
-        }
-    });
+    if (!ImportListFile(get_hwnd(), path, mode, appList_, ImportAppNames)) return;
 
     populateList();
     persistAndSignal();

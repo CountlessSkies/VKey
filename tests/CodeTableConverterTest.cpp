@@ -192,6 +192,25 @@ TEST(CodeTableConverter, Compound_ấ_TwoUnits) {
     EXPECT_EQ(r.units[1], 0x0301);  // combining acute
 }
 
+TEST(CodeTableConverter, Compound_EveryLetter_BasePlusMark) {
+    // ă/ơ/ư sit above U+00FF, so a base cut to one byte turns "ắ" into U+0003.
+    static constexpr wchar_t kMarks[] = {0x0301, 0x0300, 0x0309, 0x0303, 0x0323};
+    static constexpr const wchar_t* kRows[] = {
+        L"aáàảãạ", L"ăắằẳẵặ", L"âấầẩẫậ", L"eéèẻẽẹ", L"êếềểễệ", L"iíìỉĩị",
+        L"oóòỏõọ", L"ôốồổỗộ", L"ơớờởỡợ", L"uúùủũụ", L"ưứừửữự", L"yýỳỷỹỵ",
+        L"AÁÀẢÃẠ", L"ĂẮẰẲẴẶ", L"ÂẤẦẨẪẬ", L"EÉÈẺẼẸ", L"ÊẾỀỂỄỆ", L"IÍÌỈĨỊ",
+        L"OÓÒỎÕỌ", L"ÔỐỒỔỖỘ", L"ƠỚỜỞỠỢ", L"UÚÙỦŨỤ", L"ƯỨỪỬỮỰ", L"YÝỲỶỸỴ"};
+    for (const wchar_t* row : kRows) {
+        for (int tone = 0; tone < 5; ++tone) {
+            const auto encoded =
+                CodeTableConverter::ConvertChar(row[tone + 1], CT::UnicodeCompound);
+            ASSERT_EQ(encoded.count, 2);
+            EXPECT_EQ(encoded.units[0], row[0]);
+            EXPECT_EQ(encoded.units[1], kMarks[tone]);
+        }
+    }
+}
+
 // ============================================================================
 // CP 1258 (Vietnamese Locale) — 1 or 2 units
 // ============================================================================
@@ -526,6 +545,25 @@ TEST(CodeTableConverter, ToTitleCase_Vietnamese) {
     std::wstring input = L"vi\x1EC7t nam \x0111\x1EB9p";  // việt nam đẹp
     auto result = CodeTableConverter::ToTitleCase(input);
     EXPECT_EQ(result, L"Vi\x1EC7t Nam \x0110\x1EB9p");
+}
+
+// The file converter narrows every table that is not Unicode text to one byte per
+// unit, which used to destroy the combining marks of Unicode Compound.
+TEST(CodeTableConverter, OnlyUnicodeTextTablesNeedMoreThanOneByte) {
+    const std::wstring text = L"Tiếng Việt đủ dấu: ẤẦẨẪẬ ấầẩẫậ ờỡ ỳỹ Đ";
+    for (CodeTable table : {CodeTable::Unicode, CodeTable::TCVN3, CodeTable::VNIWindows,
+                            CodeTable::UnicodeCompound, CodeTable::VietnameseLocale}) {
+        bool fitsByte = true;
+        for (wchar_t unit : CodeTableConverter::EncodeString(text, table)) {
+            fitsByte = fitsByte && unit <= 0xFF;
+        }
+        EXPECT_EQ(fitsByte, !CodeTableConverter::IsUnicodeText(table)) << static_cast<int>(table);
+    }
+}
+
+TEST(CodeTableConverter, LowercasesTildeIAndU) {
+    EXPECT_EQ(CodeTableConverter::ToLower(L"CŨNG NGHĨ VẬY"), L"cũng nghĩ vậy");
+    EXPECT_EQ(CodeTableConverter::ToTitleCase(L"CŨNG NGHĨ VẬY"), L"Cũng Nghĩ Vậy");
 }
 
 TEST(CodeTableConverter, ToTitleCase_Empty) {

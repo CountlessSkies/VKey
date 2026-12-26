@@ -13,6 +13,7 @@
 #include "core/hotkey/HotkeyLabel.h"
 #include "core/Strings.h"
 #include "core/CrashLog.h"
+#include "core/Debug.h"
 #include <strsafe.h>
 #include <algorithm>
 #include <vector>
@@ -112,6 +113,8 @@ bool TrayIcon::Create(HINSTANCE hInstance, bool initialVietnamese) {
     // to re-read SystemConfig and redraw the tray icon.
     ChangeWindowMessageFilterEx(hwndMessage_, WM_VKEY_ICON_CHANGED, MSGFLT_ALLOW, nullptr);
     ChangeWindowMessageFilterEx(hwndMessage_, WM_VKEY_LEXICON_COMMITTED, MSGFLT_ALLOW, nullptr);
+    // Sent by a second, unelevated start of VKey; it only opens the settings window.
+    ChangeWindowMessageFilterEx(hwndMessage_, WM_VKEY_SHOW_SETTINGS, MSGFLT_ALLOW, nullptr);
 
     // Always visible
     Shell_NotifyIconW(NIM_ADD, &nid_);
@@ -135,6 +138,11 @@ void TrayIcon::Destroy() noexcept {
 
 void TrayIcon::SetVietnameseMode(bool enabled) noexcept {
     if (vietnameseMode_ == enabled) return;
+    // The only record of what the icon showed: the hook side logs why a mode
+    // changed, never that the icon followed (#40 was diagnosed without it).
+    NEXTKEY_LOG(L"Tray: icon %s → %s (tsf_app=%d, show_t=%d)",
+                vietnameseMode_ ? L"V" : L"E", enabled ? L"V" : L"E",
+                tsfActive_ ? 1 : 0, showTsfIndicator_ ? 1 : 0);
     vietnameseMode_ = enabled;
 
     RefreshIcon();
@@ -144,6 +152,10 @@ void TrayIcon::SetVietnameseMode(bool enabled) noexcept {
 
 void TrayIcon::SetTsfActive(bool active) noexcept {
     if (tsfActive_ == active) return;
+    // show_t rides along because the setting is otherwise absent from a log
+    // that was switched on after startup.
+    NEXTKEY_LOG(L"Tray: TSF app %d → %d (show_t=%d)",
+                tsfActive_ ? 1 : 0, active ? 1 : 0, showTsfIndicator_ ? 1 : 0);
     tsfActive_ = active;
     appContext_.isTsf = active;
 
@@ -185,6 +197,10 @@ void TrayIcon::SetAppContext(const TrayStatusContext& context) noexcept try {
 
     TrayStatusContext next = context;
     const bool tsfChanged = tsfActive_ != context.isTsf;
+    if (tsfChanged) {
+        NEXTKEY_LOG(L"Tray: TSF app %d → %d from app context (show_t=%d)",
+                    tsfActive_ ? 1 : 0, context.isTsf ? 1 : 0, showTsfIndicator_ ? 1 : 0);
+    }
     appContext_ = std::move(next);
     tsfActive_ = context.isTsf;
 
@@ -221,6 +237,8 @@ void TrayIcon::SetIconConfig(uint8_t style, uint32_t colorV, uint32_t colorE, bo
     customColorV_ = colorV;
     customColorE_ = colorE;
     showTsfIndicator_ = showTsfIndicator;
+    NEXTKEY_LOG(L"Tray: icon config style=%u show_t=%d", static_cast<unsigned>(style),
+                showTsfIndicator ? 1 : 0);
 
     RefreshIcon();
     NotifyIconChanged();
@@ -443,12 +461,14 @@ void TrayIcon::ShowContextMenu() {
             UINT flags = MF_STRING | (state.spellCheckLevel == level ? MF_CHECKED : 0);
             AppendMenuW(hSpellCheckMenu, flags, static_cast<UINT>(id), label);
         };
-        addSC(SpellCheckLevel::Off, TrayMenuId::SpellCheckOff, L"Tắt");
-        addSC(SpellCheckLevel::Standard, TrayMenuId::SpellCheckStandard, L"Cơ bản");
+        addSC(SpellCheckLevel::Off, TrayMenuId::SpellCheckOff, S(StringId::SPELL_CHECK_OFF));
+        addSC(SpellCheckLevel::Standard, TrayMenuId::SpellCheckStandard,
+              S(StringId::SPELL_CHECK_STANDARD));
 #if defined(VKEY_USE_RUST_ENGINE)
         // Official Classic is compiled without this definition. The item stays
         // available to Sciter and the explicit Classic + Rust dev variant.
-        addSC(SpellCheckLevel::Advanced, TrayMenuId::SpellCheckAdvanced, L"Nâng cao");
+        addSC(SpellCheckLevel::Advanced, TrayMenuId::SpellCheckAdvanced,
+              S(StringId::SPELL_CHECK_ADVANCED));
 #endif
         AppendMenuW(hMenu, MF_POPUP, reinterpret_cast<UINT_PTR>(hSpellCheckMenu), S(StringId::MENU_SPELL_CHECK));
     }
@@ -487,7 +507,7 @@ void TrayIcon::ShowContextMenu() {
         addRadio(1, TrayMenuId::InputVNI, L"VNI");
         addRadio(2, TrayMenuId::InputSimpleTelex, L"Simple Telex");
         addRadio(3, TrayMenuId::InputCombined, L"Telex + VNI");
-        addRadio(4, TrayMenuId::InputUserDefined, L"Tự định nghĩa");
+        addRadio(4, TrayMenuId::InputUserDefined, S(StringId::INPUT_METHOD_USER_DEFINED));
         AppendMenuW(hMenu, MF_POPUP, reinterpret_cast<UINT_PTR>(hInputMenu), S(StringId::MENU_INPUT_METHOD));
     }
 
@@ -680,9 +700,18 @@ bool TrayIcon::ProcessMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
                 MessageBoxW(nullptr, S(StringId::ADMIN_DEELEVATION_FAILED),
                              L"VKey", MB_ICONWARNING | MB_OK);
                 break;
-            case AdminRestartResult::NoRestartNeeded:
             case AdminRestartResult::UacDenied:
-                // Nothing to do; UacDenied already reverted config inside helper.
+                // The helper reverted the config, but the settings window still
+                // shows admin mode as on and would write it back when it saves.
+#ifdef VKEY_LITE_MODE
+                if (HWND settings = FindWindowW(L"VKeyClassicSettings", nullptr)) {
+#else
+                if (HWND settings = FindWindowW(nullptr, L"VKey Settings")) {
+#endif
+                    PostMessageW(settings, WM_VKEY_ICON_SETTINGS_CHANGED, 0, 0);
+                }
+                break;
+            case AdminRestartResult::NoRestartNeeded:
                 break;
         }
         return true;

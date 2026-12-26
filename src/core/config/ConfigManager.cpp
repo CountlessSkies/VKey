@@ -299,8 +299,6 @@ bool WriteToml(const std::string& utf8Path, const toml::table& tbl) {
 }
 
 // Security limits — shared across all Load* functions
-constexpr size_t    kMaxMacroKeyLen         = 32;
-constexpr size_t    kMaxMacroValueLen       = 20480;
 constexpr size_t    kMaxPerAppEntries       = 256;
 constexpr size_t    kMaxAppListEntries      = 1000;
 
@@ -552,8 +550,11 @@ std::wstring ConfigManager::GetAppDataDirectory() {
 
 bool ConfigManager::DirectoryWritable(const std::wstring& path) {
 #ifdef _WIN32
-    // Try to create a temp file
-    std::wstring testFile = path + L"\\__vkey_test_write__.tmp";
+    // The name is unique per caller. With a shared one, two processes probing at
+    // once made the loser look read-only and use the config in %APPDATA% instead.
+    std::wstring testFile = path + L"\\__vkey_test_write__" +
+        std::to_wstring(GetCurrentProcessId()) + L"_" +
+        std::to_wstring(GetCurrentThreadId()) + L".tmp";
     HANDLE hFile = CreateFileW(
         testFile.c_str(),
         GENERIC_WRITE,
@@ -585,6 +586,10 @@ std::optional<UIConfig> ConfigManager::LoadUIConfig(const std::wstring& path) {
                 (*ui)["background_opacity"].value_or(80)
             );
             config.pinned = (*ui)["pinned"].value_or(false);
+            config.accentColor = static_cast<uint32_t>(
+                (*ui)["accent_color"].value_or(int64_t(0)) & 0xFFFFFF);
+            config.titleColor = static_cast<uint32_t>(
+                (*ui)["title_color"].value_or(int64_t(0)) & 0xFFFFFF);
         }
 
         return config;
@@ -603,6 +608,8 @@ bool ConfigManager::SaveUIConfig(const std::wstring& path, const UIConfig& confi
         ui.insert_or_assign("show_advanced", config.showAdvanced);
         ui.insert_or_assign("background_opacity", static_cast<int64_t>(config.backgroundOpacity));
         ui.insert_or_assign("pinned", config.pinned);
+        ui.insert_or_assign("accent_color", static_cast<int64_t>(config.accentColor));
+        ui.insert_or_assign("title_color", static_cast<int64_t>(config.titleColor));
         tbl.insert_or_assign("ui", std::move(ui));
 
         return WriteToml(utf8Path, tbl);
@@ -1251,7 +1258,8 @@ std::optional<SystemConfig> ConfigManager::LoadSystemConfig(const std::wstring& 
             config.floatingIconX = static_cast<int32_t>((*system)["floating_icon_x"].value_or(int64_t(INT32_MIN)));
             config.floatingIconY = static_cast<int32_t>((*system)["floating_icon_y"].value_or(int64_t(INT32_MIN)));
             config.autoCheckUpdate = (*system)["auto_check_update"].value_or(true);
-            config.startupMode = static_cast<uint8_t>((*system)["startup_mode"].value_or(0));
+            // Older configs may hold 2 ("Remember"), which always started in Vietnamese.
+            config.startupMode = static_cast<uint8_t>((*system)["startup_mode"].value_or(0) == 1);
             config.startupDelay = static_cast<uint8_t>(std::clamp<int64_t>((*system)["startup_delay"].value_or(int64_t(0)), 0, 60));
             config.forceLightTheme = (*system)["force_light_theme"].value_or(false);
             config.watchdogEnabled = (*system)["watchdog_enabled"].value_or(false);
@@ -1323,6 +1331,7 @@ std::optional<ConvertConfig> ConfigManager::LoadConvertConfig(const std::wstring
             config.autoPaste = (*convert)["auto_paste"].value_or(false);
             config.sequential = (*convert)["sequential"].value_or(false);
             config.enableLog = (*convert)["enable_log"].value_or(false);
+            config.pinned = (*convert)["pinned"].value_or(false);
             config.sourceEncoding = static_cast<uint8_t>(
                 (*convert)["source_encoding"].value_or(0));
             config.destEncoding = static_cast<uint8_t>(
@@ -1372,6 +1381,7 @@ bool ConfigManager::SaveConvertConfig(const std::wstring& path, const ConvertCon
         convert.insert_or_assign("auto_paste", config.autoPaste);
         convert.insert_or_assign("sequential", config.sequential);
         convert.insert_or_assign("enable_log", config.enableLog);
+        convert.insert_or_assign("pinned", config.pinned);
         convert.insert_or_assign("source_encoding", static_cast<int64_t>(config.sourceEncoding));
         convert.insert_or_assign("dest_encoding", static_cast<int64_t>(config.destEncoding));
 
@@ -1416,12 +1426,14 @@ std::unordered_map<std::wstring, std::wstring> ConfigManager::LoadMacros(const s
                 auto str = val.value<std::string>();
                 if (!str) continue;
 
-                if (key.str().size() > kMaxMacroKeyLen || str->size() > kMaxMacroValueLen) {
+                std::wstring wideKey = Utf8ToWide(std::string(key.str()));
+                std::wstring wideValue = Utf8ToWide(*str);
+                if (!IsMacroWithinLimits(wideKey, wideValue)) {
                     NEXTKEY_LOG(L"[ConfigManager] Macro entry too long, skipping (key=%zu, value=%zu)",
-                                key.str().size(), str->size());
+                                wideKey.size(), wideValue.size());
                     continue;
                 }
-                data[Utf8ToWide(std::string(key.str()))] = Utf8ToWide(*str);
+                data[std::move(wideKey)] = std::move(wideValue);
             }
         }
     } catch (...) {}
@@ -1478,7 +1490,11 @@ void ConfigManager::SaveCustomKeyMap(void* table_ptr, const TypingConfig& config
 bool ConfigManager::ImportCustomKeyMap(const std::wstring& path, TypingConfig& config) {
     try {
         auto tbl = ParseTomlCached(WideToUtf8(path));
-        LoadCustomKeyMap(&tbl, config);
+        TypingConfig imported;
+        LoadCustomKeyMap(&tbl, imported);
+        // Any TOML file parses, one of another kind just has no key in it.
+        if (imported.customKeyMap == TypingConfig{}.customKeyMap) return false;
+        config.customKeyMap = imported.customKeyMap;
         return true;
     } catch (...) {
         return false;

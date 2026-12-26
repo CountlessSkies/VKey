@@ -37,11 +37,11 @@
 #include "system/WatchdogController.h"
 #include "system/BrowserExtensionController.h"
 #include "helpers/AppHelpers.h"
+#include "helpers/LexiconWireHelpers.h"
 
 #include "classic/ClassicSettingsDialog.h"
 #include "classic/ClassicMacroTableDialog.h"
 #include "classic/ClassicConvertToolDialog.h"
-#include "core/config/LexiconTransaction.h"
 #include "core/config/LexiconValidation.h"
 #include "core/config/SpellExclusionCanonicalizer.h"
 #include "core/ipc/LexiconWireManager.h"
@@ -79,88 +79,17 @@ static MainThreadWorker g_mainThreadWorker;  // Sprint 1 D9: drain config-change
 static SharedStateManager g_sharedState;
 static Wire::LexiconWireManager g_wireManager;
 static std::unique_ptr<QuickConvert> g_quickConvert;
-
-static bool PublishCurrentLexiconToWire() {
-    if (!g_wireManager.IsWritable()) return false;
-    const std::wstring configPath = ConfigManager::GetConfigPath();
-    LexiconSyncLock snapshotLock;
-    if (!snapshotLock.IsLocked() || !LexiconRecovery::RecoverIfNeeded(configPath)) {
-        NEXTKEY_LOG(L"PublishCurrentLexiconToWire: paired snapshot lock/recovery failed");
-        return false;
-    }
-    auto diskConfig = ConfigManager::LoadFromFile(configPath);
-    if (!diskConfig) return false;
-
-    std::vector<std::wstring> dictWords;
-    if (!LexiconReader::LoadUserDictionaryWordsLocked(configPath, dictWords)) {
-        NEXTKEY_LOG(L"PublishCurrentLexiconToWire: dictionary read failed; retaining prior snapshot");
-        return false;
-    }
-
-    uint64_t wireGen = ConfigManager::LoadWireGeneration(configPath);
-    if (wireGen <= g_wireManager.GetWireGeneration()) {
-        wireGen = g_wireManager.GetWireGeneration() + 1;
-        if (!ConfigManager::SaveWireGeneration(configPath, wireGen)) {
-            NEXTKEY_LOG(L"PublishCurrentLexiconToWire: failed to persist generation");
-            return false;
-        }
-    }
-    g_wireManager.SetWireGeneration(wireGen);
-
-    std::string err;
-    if (!g_wireManager.Publish(diskConfig->spellExclusions, dictWords, wireGen, diskConfig->spellSuggestEnabled, &err)) {
-        NEXTKEY_LOG(L"PublishCurrentLexiconToWire failed: %hs", err.c_str());
-        return false;
-    } else {
-        NEXTKEY_LOG(L"PublishCurrentLexiconToWire: published gen=%llu dictWords=%zu exclusions=%zu",
-                    static_cast<unsigned long long>(wireGen), dictWords.size(), diskConfig->spellExclusions.size());
-    }
-    return true;
-}
-
-static void InitLexiconWireMapping() {
-    if (g_wireManager.Create()) {
-        LexiconWriter::SetWireManager(&g_wireManager);
-        const std::wstring configPath = ConfigManager::GetConfigPath();
-        LexiconSyncLock snapshotLock;
-        if (!snapshotLock.IsLocked() || !LexiconRecovery::RecoverIfNeeded(configPath)) {
-            NEXTKEY_LOG(L"InitLexiconWireMapping: paired snapshot lock/recovery failed");
-            return;
-        }
-        uint64_t wireGen = ConfigManager::LoadWireGeneration(configPath);
-        g_wireManager.SetWireGeneration(wireGen);
-
-        std::vector<std::wstring> initialDict;
-        if (!LexiconReader::LoadUserDictionaryWordsLocked(configPath, initialDict)) {
-            NEXTKEY_LOG(L"InitLexiconWireMapping: dictionary read failed; wire remains unpublished");
-            return;
-        }
-        std::string err;
-        const auto diskConfig = ConfigManager::LoadFromFile(configPath);
-        if (!diskConfig) {
-            NEXTKEY_LOG(L"InitLexiconWireMapping: config read failed; wire remains unpublished");
-            return;
-        }
-        if (!g_wireManager.Publish(diskConfig->spellExclusions, initialDict, wireGen, diskConfig->spellSuggestEnabled, &err)) {
-            NEXTKEY_LOG(L"InitLexiconWireMapping: failed to publish initial wire snapshot: %hs", err.c_str());
-        } else {
-            NEXTKEY_LOG(L"InitLexiconWireMapping: published wire snapshot gen=%llu dictWords=%zu exclusions=%zu",
-                        static_cast<unsigned long long>(wireGen), initialDict.size(), diskConfig->spellExclusions.size());
-        }
-    } else {
-        NEXTKEY_LOG(L"InitLexiconWireMapping: failed to create wire manager");
-    }
-}
-
-static void ShutdownLexiconWireMapping() noexcept {
-    LexiconWriter::SetWireManager(nullptr);
-    g_wireManager.Close();
-    NEXTKEY_LOG(L"LexiconWireMapping closed");
-}
 static HotkeyManager::SlotId g_toggleHotkeySlot = 0;
 static HotkeyManager::SlotId g_convertHotkeySlot = 0;
 static WatchdogController g_watchdog;  // Owns heartbeat + Task Scheduler entry + VKeyWatchdog.exe lifecycle
 static BrowserExtensionController g_browserExtension;  // Owns browser native-messaging registration
+
+/// One-shot timer on the main thread, armed when an update has just been installed.
+static void CALLBACK OfferCompanionReinstall(HWND, UINT, UINT_PTR timerId, DWORD) {
+    KillTimer(nullptr, timerId);
+    g_watchdog.OfferReinstall(g_trayIcon.GetMessageWindow());
+    g_browserExtension.OfferReinstall(g_trayIcon.GetMessageWindow());
+}
 static HINSTANCE g_hInstance = nullptr;
 
 // Forward declarations
@@ -176,11 +105,27 @@ static void CleanupFloatingIcon() noexcept;
 
 /// ClassicSettingsDialog state — one instance at a time.
 /// Dialog runs its own modal message loop inside Show().
-static bool g_settingsOpen = false;
+static std::atomic<bool> g_settingsOpen{false};
+
+static HWND GetSettingsHwnd() noexcept {
+    HWND h = FindWindowW(L"VKeyClassicSettings", nullptr);
+    DWORD pid = 0;
+    if (h) GetWindowThreadProcessId(h, &pid);
+    return pid == GetCurrentProcessId() ? h : nullptr;
+}
+
+/// Settings saves on a 30 s deferred timer. Must run before the tray rewrites the
+/// TOML, and before exit, which kills the Settings thread.
+static void FlushSettings() noexcept {
+    if (HWND h = GetSettingsHwnd())
+        (void)SendMessageTimeoutW(h, WM_VKEY_FLUSH_CONFIG, 0, 0,
+                                  SMTO_NORMAL | SMTO_ABORTIFHUNG, 2000, nullptr);
+}
 
 static void SpawnSettingsDialog() {
     if (g_settingsOpen) {
-        FocusExistingWindow(FindWindowW(L"VKeyClassicSettings", nullptr));
+        // Settings is disabled while one of its dialogs is open; raise that instead.
+        if (HWND settings = GetSettingsHwnd()) FocusExistingWindow(GetLastActivePopup(settings));
         return;
     }
 
@@ -285,10 +230,7 @@ static void ApplyConfigChange(const TypingConfig& config) {
 
     SharedState state = g_sharedState.Read();
     if (state.IsValid()) {
-        state.inputMethod = static_cast<uint8_t>(config.inputMethod);
-        state.spellCheck = static_cast<uint8_t>(config.GetSpellCheckLevel());
-        state.codeTable = static_cast<uint8_t>(config.codeTable);
-        state.SetFeatureFlags(EncodeFeatureFlags(config));
+        ApplyConfigToSharedState(state, config);
         state.configGeneration++;
         g_sharedState.Write(state);
     }
@@ -299,12 +241,12 @@ static void ApplyConfigChange(const TypingConfig& config) {
     }
 
     // Notify Classic settings dialog (if open) to refresh UI
-    if (HWND settingsWnd = FindWindowW(L"VKeyClassicSettings", nullptr)) {
+    if (HWND settingsWnd = GetSettingsHwnd()) {
         PostMessageW(settingsWnd, WM_VKEY_CONFIG_CHANGED, 0, 0);
     }
 
     // Update lexicon shared memory wire mapping
-    PublishCurrentLexiconToWire();
+    PublishCurrentLexiconToWire(g_wireManager);
 }
 
 /// Applies a spell-check level chosen from the tray menu. Entering Advanced
@@ -359,8 +301,8 @@ static void ApplySpellCheckLevel(SpellCheckLevel newLevel) {
                                CREATE_BREAKAWAY_FROM_JOB, nullptr, nullptr, &si, &pi)) {
                 CloseHandle(pi.hProcess);
                 CloseHandle(pi.hThread);
+                PostMessageW(g_trayIcon.GetMessageWindow(), WM_CLOSE, 0, 0);
             }
-            PostMessageW(g_trayIcon.GetMessageWindow(), WM_CLOSE, 0, 0);
             return;
         }
     }
@@ -374,6 +316,7 @@ static void ApplySpellCheckLevel(SpellCheckLevel newLevel) {
 // ═══════════════════════════════════════════════════════════
 
 static void OnMenuCommand(TrayMenuId id) {
+    FlushSettings();
     switch (id) {
         case TrayMenuId::Settings:
             SpawnSettingsDialog();
@@ -384,11 +327,13 @@ static void OnMenuCommand(TrayMenuId id) {
             std::wstring aboutText = L"VKey Classic v" VKEY_VERSION_WSTR L"\n"
                                      L"Vietnamese Input Method Editor\n"
                                      L"Build: " + GetBuildVersion(__DATE__, __TIME__) + L"\n\n"
-                                     L"https://github.com/phatMT97/VKey\n\n";
+                                     L"https://github.com/phatMT97/VKey";
 #if defined(VKEY_USE_RUST_ENGINE)
-            aboutText += L"Bản Classic + Rust dành riêng cho kiểm thử; không phải artifact phát hành và không được SignPath ký.";
+            aboutText += L"\n\nBản Classic + Rust dành riêng cho kiểm thử; không phải artifact phát hành và không được SignPath ký.";
 #else
-            aboutText += L"VKey Classic v4.3 được ký số miễn phí bởi SignPath.io, chứng chỉ bởi SignPath Foundation.";
+            // Disabled while releases ship without Authenticode (SignPath signed v4.0–v4.2 only).
+            // Re-enable, with the correct version, once signing is back.
+            // aboutText += L"\n\nVKey Classic v4.3 được ký số miễn phí bởi SignPath.io, chứng chỉ bởi SignPath Foundation.";
 #endif
             MessageBoxW(nullptr, aboutText.c_str(), L"VKey", MB_ICONINFORMATION);
             break;
@@ -454,7 +399,7 @@ static void OnMenuCommand(TrayMenuId id) {
 
         case TrayMenuId::Restart:
             if (RestartApp()) {
-                ShutdownLexiconWireMapping();
+                ShutdownLexiconWireMapping(g_wireManager);
                 g_watchdog.SignalGracefulShutdown();
                 g_running.store(false, std::memory_order_relaxed);
                 PostQuitMessage(0);
@@ -462,7 +407,7 @@ static void OnMenuCommand(TrayMenuId id) {
             break;
 
         case TrayMenuId::Exit:
-            ShutdownLexiconWireMapping();
+            ShutdownLexiconWireMapping(g_wireManager);
             // Tell watchdog this is a user-initiated quit — skip respawn.
             g_watchdog.SignalGracefulShutdown();
             g_running.store(false, std::memory_order_relaxed);
@@ -499,6 +444,9 @@ static void OnMenuCommand(TrayMenuId id) {
                 auto config = ConfigManager::LoadOrDefault();
                 config.codeTable = ct;
                 (void)ConfigManager::SaveToFile(ConfigManager::GetConfigPath(), config);
+                if (HWND settingsWnd = GetSettingsHwnd()) {
+                    PostMessageW(settingsWnd, WM_VKEY_CONFIG_CHANGED, 0, 0);
+                }
             }
             break;
         }
@@ -579,6 +527,12 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR lpCmdLine, int) {
 
     const bool isAdminRestart = HasCmdlineFlag(lpCmdLine, ADMIN_RESTART_FLAG);
 
+    // See main.cpp for rationale — no UAC prompt just to show the running VKey.
+    if (!isAdminRestart && IsMainInstanceRunning()) {
+        ShowRunningInstance(lpCmdLine);
+        return 0;
+    }
+
     // Self-elevate if "Run as Admin" is enabled but we're not elevated.
     {
         auto preConfig = ConfigManager::LoadSystemConfigOrDefault();
@@ -589,12 +543,8 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR lpCmdLine, int) {
 
     // ── Single instance check ──
 
-    // Shared mutex name with the Sciter build (main.cpp) so the Classic and
-    // Sciter editions are mutually exclusive — only ONE VKey of EITHER edition
-    // may run at a time (both register the same "VKeyTrayClass" tray window, so
-    // the existing-instance popup below still targets whichever is running).
     // NOTE: Use default DACL (nullptr). CO SID doesn't resolve for non-container objects.
-    HANDLE hMutex = CreateMutexW(nullptr, TRUE, L"Local\\VKey_Main_Mutex");
+    HANDLE hMutex = CreateMutexW(nullptr, TRUE, MAIN_MUTEX_NAME);
     if (GetLastError() == ERROR_ALREADY_EXISTS) {
         if (isAdminRestart) {
             // See main.cpp for rationale — wait for old instance to release.
@@ -607,17 +557,8 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR lpCmdLine, int) {
             NEXTKEY_LOG(L"Admin-restart: mutex ownership acquired (%s)",
                          r == WAIT_ABANDONED ? L"abandoned" : L"released");
         } else {
-            // Another VKey (Classic or Sciter) is already running. Surface the
-            // running instance's settings, then exit silently — mirrors main.cpp.
-            HWND existingTrayWnd = FindWindowW(L"VKeyTrayClass", nullptr);
-            if (existingTrayWnd) {
-                DWORD existingPid = 0;
-                GetWindowThreadProcessId(existingTrayWnd, &existingPid);
-                if (existingPid != 0) {
-                    AllowSetForegroundWindow(existingPid);
-                }
-                PostMessageW(existingTrayWnd, WM_VKEY_SHOW_SETTINGS, 0, 0);
-            }
+            // Another instance took the mutex after the check above.
+            ShowRunningInstance(lpCmdLine);
             NEXTKEY_LOG(L"Another VKey instance is already running. Exiting.");
             CloseHandle(hMutex);
             return 0;
@@ -703,11 +644,8 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR lpCmdLine, int) {
         SharedState state;
         state.InitDefaults();
         state.flags |= SharedFlags::CLASSIC_MODE;
-        state.inputMethod = static_cast<uint8_t>(config.inputMethod);
-        state.spellCheck = static_cast<uint8_t>(config.GetSpellCheckLevel());
+        ApplyConfigToSharedState(state, config);
         state.optimizeLevel = config.optimizeLevel;
-        state.codeTable = static_cast<uint8_t>(config.codeTable);
-        state.SetFeatureFlags(EncodeFeatureFlags(config));
         state.SetHotkey(hotkeyConfig);
         if (!startVietnamese) {
             state.flags &= ~SharedFlags::VIETNAMESE_MODE;
@@ -724,7 +662,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR lpCmdLine, int) {
         g_sharedState.SetOrClearFlag(SharedFlags::TSF_POST_UPDATE_REBOOT,
             tsfInUse && pendingDllState == PendingDllState::SwapDoneNeedsReboot);
 
-        InitLexiconWireMapping();
+        InitLexiconWireMapping(g_wireManager);
     }
 
     // ── Tray Icon ──
@@ -754,13 +692,19 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR lpCmdLine, int) {
     // TSF_ACTIVE   = DLL consumes keys (foreground app in TSF list).
     // TSF_READONLY = DLL publishes HookContextAnchor for auto-cap (ordinary app).
     g_hookEngine.SetTsfModeCallback([](
-            bool tsfActive, bool tsfReadonly, bool shouldActivateProfile) {
+            bool tsfActive, bool tsfReadonly, bool shouldActivateProfile,
+            bool isRealWindow) {
         g_sharedState.SetOrClearFlag(SharedFlags::TSF_ACTIVE, tsfActive);
         g_sharedState.SetOrClearFlag(SharedFlags::TSF_READONLY, tsfReadonly);
         // Tray icon: show the colored "T" indicator while a TSF app is focused,
         // and revert to V/E when it isn't. Deferred to the tray message thread.
+        // Helper windows are skipped: clicking the tray from a TSF app would
+        // otherwise drop the "T" until focus returns, and the tray menu of a
+        // TSF app would flash it over a hook app (#40).
         if (HWND tsfTrayWnd = g_trayIcon.GetMessageWindow()) {
-            PostMessageW(tsfTrayWnd, WM_VKEY_TRAY_TSF_SYNC, tsfActive ? 1 : 0, 0);
+            if (isRealWindow) {
+                PostMessageW(tsfTrayWnd, WM_VKEY_TRAY_TSF_SYNC, tsfActive ? 1 : 0, 0);
+            }
             // #209: re-assert TIP selection on focus into a new TSF target, NOT
             // gated on V/E — selection recovery matters in both modes (the TIP
             // passes through in E). Same-HWND poll classifications are filtered
@@ -803,7 +747,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR lpCmdLine, int) {
         g_mainThreadWorker.Signal();
     });
     g_trayIcon.SetLexiconCommittedCallback([]() {
-        if (!PublishCurrentLexiconToWire()) return false;
+        if (!PublishCurrentLexiconToWire(g_wireManager)) return false;
         const auto committedConfig = ConfigManager::LoadFromFile(ConfigManager::GetConfigPath());
         if (!committedConfig) return false;
         SignalConfigChange(false, committedConfig->GetSpellCheckLevel());
@@ -879,7 +823,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR lpCmdLine, int) {
         g_hookEngine.DrainGameModeToggleOnWorker();
         g_hookEngine.SyncConfigFromSharedState();
         g_hookEngine.DrainClassifyOnWorker();
-        PublishCurrentLexiconToWire();
+        PublishCurrentLexiconToWire(g_wireManager);
         // Adaptive-tick (plan 2026-05-27): retune cadence after Signal-driven
         // wake. Same wiring as main.cpp.
         g_hookEngine.RetuneCadenceIfNeeded();
@@ -915,6 +859,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR lpCmdLine, int) {
     // ── Post-update notifications ──
 
     if (updateJustCompleted) {
+        SetTimer(nullptr, 0, 4500, OfferCompanionReinstall);  // after the toast below
         std::thread([]() {
             try {
                 Sleep(1000);
@@ -981,6 +926,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR lpCmdLine, int) {
 
     // ── Cleanup ──
 
+    FlushSettings();
     // Catch graceful exits that didn't go through the tray-Exit branch (e.g.
     // WM_CLOSE from the updater handover) so the watchdog skips respawn.
     // Idempotent — safe even if SignalGracefulShutdown was already called.
@@ -996,7 +942,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR lpCmdLine, int) {
     CleanupFloatingIcon();
     timeEndPeriod(1);
     g_trayIcon.Destroy();
-    ShutdownLexiconWireMapping();
+    ShutdownLexiconWireMapping(g_wireManager);
 
     NEXTKEY_LOG(L"Exiting (Lite mode)");
 

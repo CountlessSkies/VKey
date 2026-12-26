@@ -4,7 +4,7 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Tùy chỉnh icon</title>
+    <title data-i18n="is.title">Icon &amp; màu giao diện</title>
     <link rel="stylesheet" href="../shared/theme.css">
     <link rel="stylesheet" href="../shared/base.css">
     <link rel="stylesheet" href="../shared/toggle.css">
@@ -20,7 +20,7 @@
     <div class="container" id="main-container">
         <div class="title-bar">
             <span class="app-logo">V</span>
-            <span class="title-text" data-i18n="is.title">Tùy chỉnh icon</span>
+            <span class="title-text" data-i18n="is.title">Icon &amp; màu giao diện</span>
             <button class="btn-close" id="btn-close" title="Đóng" data-i18n-title="close">
                 <svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 256 256"><path d="M205.66,194.34a8,8,0,0,1-11.32,11.32L128,139.31,61.66,205.66a8,8,0,0,1-11.32-11.32L116.69,128,50.34,61.66A8,8,0,0,1,61.66,50.34L128,116.69l66.34-66.35a8,8,0,0,1,11.32,11.32L139.31,128Z"></path></svg>
             </button>
@@ -28,7 +28,7 @@
 
         <div class="content-section">
             <p class="dialog-description" data-i18n="is.description">
-                Tùy chỉnh icon khay hệ thống, TSF và chỉ báo nổi.
+                Tùy chỉnh icon khay hệ thống, TSF, chỉ báo nổi và màu giao diện.
             </p>
 
             <div class="section-label" data-i18n="is.tray_section">Icon khay hệ thống</div>
@@ -103,6 +103,42 @@
                 <div class="secondary-action-row">
                     <button class="btn-action btn-secondary" id="btn-reset-floating-icon"
                         data-i18n="s.reset_position">Đặt lại vị trí</button>
+                </div>
+            </div>
+
+            <div class="section-label" data-i18n="is.ui_section">Giao diện</div>
+            <div class="settings-card icon-card">
+                <div class="setting-row">
+                    <div class="setting-copy">
+                        <span class="setting-label" data-i18n="is.accent_color">Màu nhấn</span>
+                        <span class="setting-hint" data-i18n="is.accent_color_hint">
+                            Màu nút, công tắc và thanh trượt của VKey.
+                        </span>
+                    </div>
+                    <div class="color-picker-group">
+                        <button class="color-swatch" id="btn-color-accent" title="Chọn màu nhấn"
+                            data-i18n-title="is.accent_color_pick">
+                            <span class="color-swatch-preview" id="preview-color-accent"></span>
+                        </button>
+                        <button class="btn-action btn-secondary btn-compact" id="btn-reset-accent"
+                            data-i18n="is.reset_colors">Mặc định</button>
+                    </div>
+                </div>
+                <div class="setting-row row-divider">
+                    <div class="setting-copy">
+                        <span class="setting-label" data-i18n="is.title_color">Màu tiêu đề</span>
+                        <span class="setting-hint" data-i18n="is.title_color_hint">
+                            Màu chữ tiêu đề của các cửa sổ VKey.
+                        </span>
+                    </div>
+                    <div class="color-picker-group">
+                        <button class="color-swatch" id="btn-color-title" title="Chọn màu tiêu đề"
+                            data-i18n-title="is.title_color_pick">
+                            <span class="color-swatch-preview" id="preview-color-title"></span>
+                        </button>
+                        <button class="btn-action btn-secondary btn-compact" id="btn-reset-title"
+                            data-i18n="is.reset_colors">Mặc định</button>
+                    </div>
                 </div>
             </div>
         </div>

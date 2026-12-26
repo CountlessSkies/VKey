@@ -3,10 +3,14 @@
 
 #include "SpellExclusionsDialog.h"
 #include "helpers/AppHelpers.h"
+#include "helpers/ImportModePrompt.h"
+#include "helpers/TextFileIO.h"
+#include "core/TextFileCodec.h"
 #include "core/config/ConfigManager.h"
 #include "core/config/LexiconTransaction.h"
 #include "core/config/LexiconValidation.h"
 #include "core/config/SpellExclusionCanonicalizer.h"
+#include "core/Strings.h"
 #include "core/WinStrings.h"
 #include "sciter-x-dom.hpp"
 #include "DialogUtils.h"
@@ -75,7 +79,7 @@ void SpellExclusionsDialog::populateUI() {
 
     call_function("setInitialData", sciter::value(spellSuggestEnabled_), userWordsArr, exclArr);
     if (!dataLoaded_) {
-        call_function("showFieldError", sciter::value(L"Không thể nạp từ điển và cấu hình. Hãy đóng và mở lại cửa sổ."));
+        call_function("showFieldError", sciter::value(S(StringId::LEXICON_LOAD_FAILED)));
     }
 }
 
@@ -185,11 +189,11 @@ void SpellExclusionsDialog::addEntry(int targetList, const std::wstring& text) {
             return;
         }
         if (userDictWords_.size() >= kMaxUserDictEntries) {
-            call_function("showFieldError", sciter::value(L"Từ điển cá nhân đã đạt giới hạn 1.024 từ."));
+            call_function("showFieldError", sciter::value(S(StringId::LEXICON_DICT_FULL)));
             return;
         }
         if (std::find(userDictWords_.begin(), userDictWords_.end(), normalized) != userDictWords_.end()) {
-            call_function("showFieldError", sciter::value(L"Từ này đã có trong từ điển cá nhân."));
+            call_function("showFieldError", sciter::value(S(StringId::LEXICON_DICT_DUPLICATE)));
             return;
         }
         userDictWords_.push_back(normalized);
@@ -204,11 +208,11 @@ void SpellExclusionsDialog::addEntry(int targetList, const std::wstring& text) {
             return;
         }
         if (spellExclusions_.size() >= 8) {
-            call_function("showFieldError", sciter::value(L"Danh sách ngoại lệ đã đạt tối đa 8 từ."));
+            call_function("showFieldError", sciter::value(S(StringId::LEXICON_EXCL_FULL)));
             return;
         }
         if (std::find(spellExclusions_.begin(), spellExclusions_.end(), normalized) != spellExclusions_.end()) {
-            call_function("showFieldError", sciter::value(L"Từ viết tắt này đã có trong danh sách ngoại lệ."));
+            call_function("showFieldError", sciter::value(S(StringId::LEXICON_EXCL_DUPLICATE)));
             return;
         }
         spellExclusions_.push_back(normalized);
@@ -273,43 +277,43 @@ void SpellExclusionsDialog::importEntries(int targetList) {
     );
     if (path.empty()) return;
 
-    std::ifstream file(path, std::ios::binary);
-    if (!file.is_open()) {
-        MessageBoxW(get_hwnd(), L"Không thể mở file được chọn.", L"Lỗi mở file", MB_OK | MB_ICONERROR);
+    const auto bytes = ReadFileBytes(path);
+    if (!bytes) {
+        MessageBoxW(get_hwnd(), S(StringId::LEXICON_FILE_OPEN_FAILED), S(StringId::LEXICON_FILE_OPEN_TITLE), MB_OK | MB_ICONERROR);
         return;
     }
+    const std::string content = TextFileCodec::ToUtf8(*bytes);
 
-    std::string content((std::istreambuf_iterator<char>(file)),
-                         std::istreambuf_iterator<char>());
-    file.close();
-
-    int choice = MessageBoxW(
-        get_hwnd(),
-        L"Bạn có muốn thêm tiếp vào danh sách hiện tại (Chọn YES) hay thay thế toàn bộ danh sách (Chọn NO)?",
-        L"Chế độ nhập dữ liệu",
-        MB_YESNOCANCEL | MB_ICONQUESTION
-    );
-    if (choice == IDCANCEL) return;
-    bool append = (choice == IDYES);
+    const ImportMode mode = AskImportMode(get_hwnd());
+    if (mode == ImportMode::Cancel) return;
+    const bool append = (mode == ImportMode::Append);
 
     if (targetList == 0) {
         auto res = LexiconValidator::ParseAndValidateUserDictText(content, append ? &userDictWords_ : nullptr, append);
         if (!res.validation.Succeeded()) {
-            MessageBoxW(get_hwnd(), res.validation.errorMessage.c_str(), L"Lỗi dữ liệu", MB_OK | MB_ICONERROR);
+            MessageBoxW(get_hwnd(), res.validation.errorMessage.c_str(), S(StringId::LEXICON_INVALID_DATA_TITLE), MB_OK | MB_ICONERROR);
+            return;
+        }
+        if (res.addedCount + res.duplicateCount == 0) {
+            ShowNothingImported(get_hwnd());
             return;
         }
         userDictWords_ = std::move(res.entries);
         (void)saveAndApply(false);
-        call_function("showSuccessToast", sciter::value(L"Nhập từ điển thành công!"));
+        call_function("showSuccessToast", sciter::value(S(StringId::LEXICON_DICT_IMPORTED)));
     } else {
         auto res = LexiconValidator::ParseAndValidateSpellExclusionsText(content, append ? &spellExclusions_ : nullptr, append);
         if (!res.validation.Succeeded()) {
-            MessageBoxW(get_hwnd(), res.validation.errorMessage.c_str(), L"Lỗi dữ liệu", MB_OK | MB_ICONERROR);
+            MessageBoxW(get_hwnd(), res.validation.errorMessage.c_str(), S(StringId::LEXICON_INVALID_DATA_TITLE), MB_OK | MB_ICONERROR);
+            return;
+        }
+        if (res.addedCount + res.duplicateCount == 0) {
+            ShowNothingImported(get_hwnd());
             return;
         }
         spellExclusions_ = std::move(res.entries);
         (void)saveAndApply(false);
-        call_function("showSuccessToast", sciter::value(L"Nhập ngoại lệ thành công!"));
+        call_function("showSuccessToast", sciter::value(S(StringId::LEXICON_EXCL_IMPORTED)));
     }
 }
 
@@ -332,13 +336,13 @@ void SpellExclusionsDialog::exportEntries(int targetList) {
 
     std::ofstream file(path, std::ios::binary);
     if (!file.is_open()) {
-        MessageBoxW(get_hwnd(), L"Không thể tạo file xuất dữ liệu.", L"Lỗi", MB_OK | MB_ICONERROR);
+        MessageBoxW(get_hwnd(), S(StringId::LEXICON_EXPORT_FAILED), S(StringId::ERROR_TITLE), MB_OK | MB_ICONERROR);
         return;
     }
     file.write(content.data(), content.size());
     file.close();
 
-    MessageBoxW(get_hwnd(), L"Xuất danh sách thành công.", L"Thành công", MB_OK | MB_ICONINFORMATION);
+    MessageBoxW(get_hwnd(), S(StringId::LEXICON_EXPORT_DONE), S(StringId::LEXICON_DONE_TITLE), MB_OK | MB_ICONINFORMATION);
 }
 
 void SpellExclusionsDialog::reloadData() {
@@ -361,15 +365,15 @@ void SpellExclusionsDialog::reloadData() {
 
 bool SpellExclusionsDialog::saveAndApply(bool showToast) {
     if (!dataLoaded_) {
-        MessageBoxW(get_hwnd(), L"Chưa nạp được từ điển và cấu hình. Hãy đóng và mở lại cửa sổ.", L"Lỗi đọc dữ liệu", MB_OK | MB_ICONERROR);
+        MessageBoxW(get_hwnd(), S(StringId::LEXICON_NOT_LOADED), S(StringId::LEXICON_READ_ERROR_TITLE), MB_OK | MB_ICONERROR);
         return false;
     }
     auto configPath = ConfigManager::GetConfigPath();
 
     auto canon = SpellExclusionCanonicalizer::Canonicalize(spellExclusions_);
     if (!canon.Succeeded()) {
-        std::wstring err = L"Ngoại lệ viết tắt không hợp lệ: " + canon.error.message;
-        MessageBoxW(get_hwnd(), err.c_str(), L"Lỗi", MB_OK | MB_ICONERROR);
+        std::wstring err = S(StringId::LEXICON_EXCL_INVALID) + canon.error.message;
+        MessageBoxW(get_hwnd(), err.c_str(), S(StringId::ERROR_TITLE), MB_OK | MB_ICONERROR);
         return false;
     }
     spellExclusions_ = std::move(canon.entries);
@@ -377,7 +381,7 @@ bool SpellExclusionsDialog::saveAndApply(bool showToast) {
     const bool ok = LexiconWriter::CommitLexiconUpdate(
         configPath, spellSuggestEnabled_, spellExclusions_, userDictWords_);
     if (!ok) {
-        MessageBoxW(get_hwnd(), L"Lỗi khi thực hiện giao dịch lưu từ điển và cấu hình.", L"Lỗi giao dịch", MB_OK | MB_ICONERROR);
+        MessageBoxW(get_hwnd(), S(StringId::LEXICON_SAVE_FAILED), S(StringId::LEXICON_SAVE_FAILED_TITLE), MB_OK | MB_ICONERROR);
         return false;
     }
 
@@ -386,8 +390,8 @@ bool SpellExclusionsDialog::saveAndApply(bool showToast) {
     if (!ApplyCommittedLexicon()) {
         MessageBoxW(
             get_hwnd(),
-            L"Đã lưu dữ liệu nhưng chưa thể áp dụng ngay. Vui lòng khởi động lại VKey.",
-            L"Chưa thể áp dụng",
+            S(StringId::LEXICON_NOT_APPLIED),
+            S(StringId::LEXICON_NOT_APPLIED_TITLE),
             MB_OK | MB_ICONWARNING);
         return false;
     }

@@ -2,8 +2,10 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 #include "system/ExtensionInstaller.h"
+#include "core/ReleaseAssetName.h"
 #include "core/Version.h"
 #include "core/Debug.h"
+#include "core/Strings.h"
 #include "core/security/ExtensionTrust.h"
 
 #ifdef _WIN32
@@ -48,13 +50,14 @@ std::wstring ExtensionInstaller::GetExtensionPath(ExtensionType type) noexcept {
 
 std::wstring ExtensionInstaller::GetExtensionDownloadUrl(ExtensionType type) {
 #ifdef VKEY_LITE_MODE
-    const std::wstring assetName = type == ExtensionType::Watchdog
-        ? L"VKeyClassicWatchdog.exe" : L"VKeyClassicBrowserHost.exe";
+    const std::wstring_view stem = type == ExtensionType::Watchdog
+        ? L"VKeyClassicWatchdog" : L"VKeyClassicBrowserHost";
 #else
-    const std::wstring assetName = GetExtensionExeName(type);
+    const std::wstring_view stem = type == ExtensionType::Watchdog
+        ? L"VKeyWatchdog" : L"VKeyBrowserHost";
 #endif
     return L"https://github.com/phatMT97/VKey/releases/download/"
-           L"v" VKEY_VERSION_WSTR L"/" + assetName;
+           L"v" VKEY_VERSION_WSTR L"/" + ArchReleaseAssetName(stem, L".exe");
 }
 
 std::wstring ExtensionInstaller::GetReleasePageUrl() {
@@ -67,7 +70,9 @@ bool ExtensionInstaller::IsInstalledAndTrusted(ExtensionType type) noexcept {
 }
 
 #ifdef _WIN32
-bool ExtensionInstaller::EnsureInstalledWithUi(ExtensionType type, HWND parentHwnd) noexcept {
+bool ExtensionInstaller::EnsureInstalledWithUi(ExtensionType type, HWND parentHwnd,
+                                               bool* declined) noexcept {
+    if (declined) *declined = false;
     const std::wstring exeName = GetExtensionExeName(type);
     const std::wstring path = GetExtensionPath(type);
 
@@ -82,28 +87,36 @@ bool ExtensionInstaller::EnsureInstalledWithUi(ExtensionType type, HWND parentHw
         std::wstring reason;
         (void)Security::VerifyExtensionBinary(path, TrustKind(type), &reason);
 
-        const std::wstring warnMsg = L"Tệp " + exeName +
-            L" hiện có trong thư mục ứng dụng nhưng không vượt qua kiểm tra an toàn:\n" +
-            reason + L"\n\nBạn có muốn tải lại phiên bản chính thức từ GitHub Release không?";
+        const std::wstring warnMsg = exeName + Localized(
+                L" hiện có không khớp với phiên bản VKey này (thường gặp ngay sau khi cập nhật):\n",
+                L" does not match this VKey version (common right after an update):\n") +
+            reason + Localized(
+                L"\n\nBạn có muốn tải lại phiên bản chính thức từ GitHub Release không?",
+                L"\n\nDownload the official version again from GitHub Releases?");
 
-        int choice = MessageBoxW(parentHwnd, warnMsg.c_str(), L"Cảnh báo an toàn VKey",
+        int choice = MessageBoxW(parentHwnd, warnMsg.c_str(),
+                                 Localized(L"Cảnh báo an toàn VKey", L"VKey security warning"),
                                  MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON1);
         if (choice != IDYES) {
+            if (declined) *declined = true;
             return false;
         }
     } else {
         // File does not exist: prompt to download
-        std::wstring featureName = (type == ExtensionType::Watchdog)
-            ? L"Tự khởi động lại khi crash (Watchdog)"
-            : L"Hỗ trợ trình duyệt (Browser Host)";
+        const std::wstring featureName = S(type == ExtensionType::Watchdog
+            ? StringId::MENU_EXT_WATCHDOG : StringId::MENU_EXT_BROWSER);
 
-        std::wstring promptMsg = L"Tiện ích mở rộng \"" + featureName +
-            L"\" chưa được cài đặt.\n\n"
-            L"Bạn có muốn tải về tệp " + exeName + L" chính thức từ GitHub Release không?";
+        const std::wstring promptMsg =
+            Localized(L"Tiện ích mở rộng \"", L"The extension \"") + featureName +
+            Localized(L"\" chưa được cài đặt.\n\nBạn có muốn tải về tệp ",
+                      L"\" is not installed.\n\nDownload the official ") + exeName +
+            Localized(L" chính thức từ GitHub Release không?", L" from GitHub Releases?");
 
-        int choice = MessageBoxW(parentHwnd, promptMsg.c_str(), L"Tiện ích mở rộng VKey",
+        int choice = MessageBoxW(parentHwnd, promptMsg.c_str(),
+                                 Localized(L"Tiện ích mở rộng VKey", L"VKey extension"),
                                  MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON1);
         if (choice != IDYES) {
+            if (declined) *declined = true;
             return false;
         }
     }
@@ -121,9 +134,13 @@ bool ExtensionInstaller::EnsureInstalledWithUi(ExtensionType type, HWND parentHw
         NEXTKEY_LOG(L"ExtensionInstaller: download failed for %ls (hr=0x%lx)", exeName.c_str(), hr);
 
         int choice = MessageBoxW(parentHwnd,
-            L"Không thể tải về tệp tiện ích mở rộng từ GitHub (lỗi kết nối hoặc phiên bản chưa phát hành).\n\n"
-            L"Bạn có muốn mở trang GitHub Releases trên trình duyệt để kiểm tra không?",
-            L"Tải tiện ích thất bại", MB_YESNO | MB_ICONERROR | MB_DEFBUTTON1);
+            Localized(
+                L"Không thể tải về tệp tiện ích mở rộng từ GitHub (lỗi kết nối hoặc phiên bản chưa phát hành).\n\n"
+                L"Bạn có muốn mở trang GitHub Releases trên trình duyệt để kiểm tra không?",
+                L"Could not download the extension from GitHub (no connection, or this version is not released yet).\n\n"
+                L"Open the GitHub Releases page in your browser to check?"),
+            Localized(L"Tải tiện ích thất bại", L"Extension download failed"),
+            MB_YESNO | MB_ICONERROR | MB_DEFBUTTON1);
         if (choice == IDYES) {
             ShellExecuteW(nullptr, L"open", GetReleasePageUrl().c_str(), nullptr, nullptr, SW_SHOWNORMAL);
         }
@@ -140,10 +157,20 @@ bool ExtensionInstaller::EnsureInstalledWithUi(ExtensionType type, HWND parentHw
                     exeName.c_str(), reason.c_str());
 
         MessageBoxW(parentHwnd,
-            (L"Tệp tải về không vượt qua kiểm tra an toàn:\n" + reason +
-             L"\n\nĐã hủy cài đặt để bảo vệ máy tính của bạn.").c_str(),
-            L"Xác thực thất bại", MB_OK | MB_ICONERROR);
+            (Localized(L"Tệp tải về không vượt qua kiểm tra an toàn:\n",
+                       L"The downloaded file did not pass the security check:\n") + reason +
+             Localized(L"\n\nĐã hủy cài đặt để bảo vệ máy tính của bạn.",
+                       L"\n\nThe installation was cancelled to protect your computer.")).c_str(),
+            Localized(L"Xác thực thất bại", L"Verification failed"), MB_OK | MB_ICONERROR);
         return false;
+    }
+
+    // The browser can still be running the previous companion. A running image can
+    // be renamed but not replaced; CleanupOldUpdateFiles() deletes the renamed file.
+    if (GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES &&
+        !DeleteFileW(path.c_str())) {
+        const std::wstring parked = path.substr(0, path.size() - 4) + L"_old.exe";
+        (void)MoveFileExW(path.c_str(), parked.c_str(), MOVEFILE_REPLACE_EXISTING);
     }
 
     // 5. Activate staging file into destination
@@ -151,8 +178,10 @@ bool ExtensionInstaller::EnsureInstalledWithUi(ExtensionType type, HWND parentHw
         DeleteFileW(staging.c_str());
         NEXTKEY_LOG(L"ExtensionInstaller: MoveFileExW failed for %ls (err=%lu)",
                     path.c_str(), GetLastError());
-        MessageBoxW(parentHwnd, L"Không thể ghi tệp vào thư mục ứng dụng (vui lòng kiểm tra quyền ghi).",
-                    L"Lỗi cài đặt", MB_OK | MB_ICONERROR);
+        MessageBoxW(parentHwnd,
+                    Localized(L"Không thể ghi tệp vào thư mục ứng dụng (vui lòng kiểm tra quyền ghi).",
+                              L"Could not write the file to the VKey folder (please check the write permission)."),
+                    Localized(L"Lỗi cài đặt", L"Installation error"), MB_OK | MB_ICONERROR);
         return false;
     }
 

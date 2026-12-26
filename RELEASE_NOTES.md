@@ -1,30 +1,47 @@
-# VKey v4.4.0 🚀
+# VKey v4.4.1 🚀
 
-Bản cập nhật tập trung cải thiện **gõ tắt, tương thích ứng dụng và độ ổn định**.
+Bản cập nhật giúp VKey **ít sửa nhầm tiếng Anh hơn**, gõ ổn định hơn và có thêm **bản cho Windows on ARM**. Cách dùng từng tùy chọn xem trong [Hướng dẫn sử dụng](https://github.com/phatMT97/VKey/blob/Main/docs/GUIDE.md).
 
-### ✨ Tính năng mới
-- **Khởi động lại từ khay hệ thống (Restart VKey):** Thêm tùy chọn "Khởi động lại" ngay trên menu chuột phải ở khay hệ thống. Giúp khởi động lại bộ gõ chỉ với 1 cú click để lấy lại vị trí đầu chuỗi hook bàn phím khi bị phần mềm khác (game, AutoText ngoài, RDP...) đè hook. ([#274](https://github.com/phatMT97/VKey/issues/274))
-- **Trì hoãn khởi động cùng Windows (Startup Delay):** Thêm tùy chọn cấu hình số giây trì hoãn khi khởi động cùng Windows (0–60 giây, khuyến nghị 3–5 giây) trong Cài đặt → Hệ thống. Giúp VKey luôn khởi động sau các ứng dụng chạy nền khác để tránh xung đột hook. ([#274](https://github.com/phatMT97/VKey/issues/274))
-- **Khôi phục gõ tắt bằng Backspace:** Gõ `bbh` → `bún bò Huế`, nhấn Backspace để trở lại `bbh`. Cho phép thay đổi từ gõ tắt sau khi Backspace. ([#264](https://github.com/phatMT97/VKey/issues/264))
-- **Cải thiện viết hoa macro:** `BBH` → `BÚN BÒ HUẾ`, `Bbh` → `Bún bò Huế`. Có thêm tùy chọn viết hoa đầu từng từ. ([#265](https://github.com/phatMT97/VKey/issues/265))
-- **Tương thích WebView2 / Tauri:** Thêm cách gửi phím mới, khắc phục lỗi mất ký tự tiếng Việt trong Mooring và terminal nhúng.
+## ✨ Tính năng mới
 
-### 🛠️ Sửa lỗi và cải thiện
-- Khắc phục lỗi **Ctrl/Alt/Win kết hợp Backspace** gây xoá nhầm từ hoặc dòng. ([#267](https://github.com/phatMT97/VKey/issues/267))
-- Sửa lỗi tự khởi động cùng Windows khi chạy bằng quyền Administrator. ([#261](https://github.com/phatMT97/VKey/issues/261))
-- Cải thiện giao diện sáng, bố cục, cuộn trang và trạng thái E/V.
-- Sửa lỗi cửa sổ phụ luôn nổi, mở trùng và đồng bộ trạng thái ghim.
-- Giữ nguyên nội dung đang gõ khi chuyển chế độ hoặc tạm tắt bộ gõ.
-- Cải thiện màu sắc và độ tương phản UI giúp tăng khả năng hiển thị.
-- Sửa lỗi hướng dẫn tải thủ công engine chưa đầy đủ.
-- **Cải thiện engine gõ tiếng Việt nâng cao:**
-    - Sửa các lỗi gõ tiếng Việt.
-    - Giảm size của file dll.
-    - Tăng tốc độ nhận diện từ ngữ.
-    - Thêm khả năng nhận diện theo ngữ cảnh **(hiện tại vẫn chỉ hạn chế một số từ)**, ví dụ nếu gõ riêng d-d-i-e-u (đieu) -> điều, nếu trước đó có từ "nói" -> nói điêu (không có dấu huyền).
+- **Windows on ARM:** máy dùng chip ARM như Snapdragon tải `VKey-arm64.zip` hoặc `VKeyClassic-arm64.zip`. Máy thường vẫn dùng bản `x64` như trước.
+- **Cốc Cốc:** extension [VKey Browser](https://github.com/phatMT97/VKey-Browser) giờ dùng được trên Cốc Cốc. Xem [hướng dẫn](https://github.com/phatMT97/VKey/blob/Main/docs/BROWSER_EXTENSION.md).
 
-### 🛡️ VirusTotal
-Kết quả quét SHA-256 sẽ được cập nhật sau khi hoàn tất phát hành.
+## 🛠️ Cải thiện và sửa lỗi
+
+- Gõ ổn định hơn, sửa một số trường hợp đặt dấu sai như `yen16` → `yến`.
+- **Hoàn tác gõ tắt:** Backspace lần đầu chỉ xoá dấu cách hoặc dấu câu vừa gõ, lần thứ hai mới trở về từ gõ tắt. ([#264](https://github.com/phatMT97/VKey/issues/264))
+- Chế độ V/E không còn tự đổi khi bấm khay hệ thống hoặc sau khi rời ứng dụng loại trừ. ([#40](https://github.com/phatMT97/VKey/issues/40))
+- Chế độ TSF dùng được kiểu gõ **Telex + VNI** và **Tự định nghĩa**.
+- **Chuyển mã nhanh** dùng được ở nhiều ứng dụng hơn và không làm mất ảnh hoặc file đang copy.
+- Nhập danh sách từ file hỏi rõ **Thêm vào** hay **Thay thế**. ([#288](https://github.com/phatMT97/VKey/issues/288))
+- Biểu tượng V/E của extension trên trình duyệt đổi nhanh hơn.
+- Cải thiện giao diện và sửa nhiều lỗi nhỏ.
+
+## Riêng bản Sciter
+
+- **Kiểm tra chính tả nâng cao** không còn sửa nhầm nhiều từ tiếng Anh khi gõ Telex: `error`, `issue`, `office`, `current`, `things`, `OKR` giờ giữ nguyên.
+- Cũng ở chế độ này, đặt dấu đúng hơn, như `ro26i` → `rồi`, `tha16y` → `thấy`; xoá vài chữ cuối rồi gõ lại ít bị mất dấu hơn.
+
+## Riêng bản Classic
+
+- Sửa một số lỗi giao diện. ([#266](https://github.com/phatMT97/VKey/issues/266))
+
+## Lưu ý khi nâng cấp
+
+- **Đang dùng Kiểm tra chính tả nâng cao:** lần đầu mở VKey sau khi cập nhật sẽ có hộp hỏi cài lại engine, chọn **Tải và cài đặt tự động**.
+- **Đang dùng extension VKey Browser:** đóng hẳn trình duyệt trước khi cập nhật lần này. Các lần sau không cần nữa.
+- **Dùng Cốc Cốc:** cập nhật cả VKey lẫn extension.
+- **BS giữ chữ khi có gợi ý** đổi tên thành **Không chèn ký tự mồi**. Nên tắt, trừ khi bạn bị mất chữ ở ô Email hoặc OTP. Xem [hướng dẫn](https://github.com/phatMT97/VKey/blob/Main/docs/GUIDE.md#backspace-suggest). ([#277](https://github.com/phatMT97/VKey/discussions/277))
+- **Máy ARM đang chạy bản x64:** muốn chuyển sang bản ARM64 thì tải về và cài thủ công một lần.
+
+## Chữ ký số
+
+Cả Sciter và Classic đều **chưa được ký Authenticode**, nên Windows SmartScreen hoặc phần mềm diệt virus có thể cảnh báo. Các gói cập nhật vẫn được xác minh bằng chữ ký gói của dự án trước khi cài.
+
+## 🛡️ VirusTotal
+
+Kết quả quét theo SHA-256 sẽ được cập nhật sau khi phát hành. Xem [hướng dẫn kiểm tra bản tải](https://github.com/phatMT97/VKey/blob/Main/docs/ANTIVIRUS.md).
 
 ---
 

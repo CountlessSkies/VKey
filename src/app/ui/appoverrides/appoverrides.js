@@ -17,18 +17,18 @@ document.ready = function () {
     });
 };
 
-// ===== Input Method Labels =====
+// ===== List Labels (shorter than the dropdown texts, to fit the columns) =====
 var inputMethodLabels = {
-    "-1": "Mặc định",
+    "-1": { vi: "Mặc định", en: "Default" },
     0: "Telex",
     1: "VNI",
     2: "Simple Telex",
     3: "Telex + VNI",
-    4: "Tự định nghĩa"
+    4: { vi: "Tự định nghĩa", en: "User-defined" }
 };
 
 var encodingLabels = {
-    "-1": "Mặc định",
+    "-1": { vi: "Mặc định", en: "Default" },
     0: "Unicode",
     1: "TCVN3",
     2: "VNI Win",
@@ -37,29 +37,18 @@ var encodingLabels = {
 };
 
 var sendMethodLabels = {
-    "-1": "Mặc định",
+    "-1": { vi: "Mặc định", en: "Default" },
     1: "Clipboard",
     2: "Firefox",
     3: "Cloud/Remote",
-    4: "Thay thế trực tiếp",
-    5: "Chế độ game",
+    4: { vi: "Thay thế trực tiếp", en: "Direct replace" },
+    5: { vi: "Chế độ game", en: "Game mode" },
     6: "WebView App"
 };
 
-var sendMethodLabelsEn = {
-    "-1": "Default",
-    1: "Clipboard",
-    2: "Firefox",
-    3: "Cloud/Remote",
-    4: "Direct replace",
-    5: "Game mode",
-    6: "WebView App"
-};
-
-function getSendMethodLabel(sndKey) {
-    var isEn = (typeof getLang === "function" && getLang() === "en");
-    var map = isEn ? sendMethodLabelsEn : sendMethodLabels;
-    return map[sndKey] || "-";
+function getListLabel(labels, value) {
+    var label = labels[value];
+    return (label && label[getLang()]) || label || "-";
 }
 
 // ===== Running Apps Dropdown =====
@@ -384,21 +373,21 @@ function addAppToList(appName, inputMethod, encodingOverride, sendMethod, chatOn
     var methodSpan = document.createElement("span");
     methodSpan.className = "app-item-inputmethod";
     var mthKey = (inputMethod === undefined || inputMethod === null) ? "-1" : String(inputMethod);
-    methodSpan.textContent = inputMethodLabels[mthKey] || "-";
+    methodSpan.textContent = getListLabel(inputMethodLabels, mthKey);
     item.appendChild(methodSpan);
 
     // Encoding column
     var encodingSpan = document.createElement("span");
     encodingSpan.className = "app-item-encoding";
     var encKey = (encodingOverride === undefined || encodingOverride === null) ? "-1" : String(encodingOverride);
-    encodingSpan.textContent = encodingLabels[encKey] || "-";
+    encodingSpan.textContent = getListLabel(encodingLabels, encKey);
     item.appendChild(encodingSpan);
 
     // SendMethod column
     var sendSpan = document.createElement("span");
     sendSpan.className = "app-item-sendmethod";
     var sndKey = (sendMethod === undefined || sendMethod === null) ? "-1" : String(sendMethod);
-    sendSpan.textContent = chatOnly ? "—" : getSendMethodLabel(sndKey);
+    sendSpan.textContent = chatOnly ? "—" : getListLabel(sendMethodLabels, sndKey);
     item.appendChild(sendSpan);
 
     // Vietnamese scope column
@@ -432,7 +421,7 @@ function setAppScope(appName, chatOnly) {
     if (!item) return;
     item.setAttribute("data-chat", chatOnly ? "1" : "0");
     var send = item.querySelector(".app-item-sendmethod");
-    if (send) send.textContent = chatOnly ? "—" : getSendMethodLabel(item.getAttribute("data-send") || "-1");
+    if (send) send.textContent = chatOnly ? "—" : getListLabel(sendMethodLabels, item.getAttribute("data-send") || "-1");
     var scope = item.querySelector(".app-item-scope");
     if (scope) {
         scope.className = chatOnly ? "app-item-scope chat" : "app-item-scope";
@@ -449,9 +438,9 @@ function updateAppInList(appName, inputMethod, encodingOverride, sendMethod) {
     item.setAttribute("data-enc", String(encodingOverride));
     item.setAttribute("data-send", String(sendMethod));
     var m = item.querySelector(".app-item-inputmethod");
-    if (m) m.textContent = inputMethodLabels[String(inputMethod)] || "-";
+    if (m) m.textContent = getListLabel(inputMethodLabels, String(inputMethod));
     var e = item.querySelector(".app-item-encoding");
-    if (e) e.textContent = encodingLabels[String(encodingOverride)] || "-";
+    if (e) e.textContent = getListLabel(encodingLabels, String(encodingOverride));
 }
 
 function removeAppFromList(appName) {

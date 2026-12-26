@@ -14,6 +14,7 @@
 #include "ClassicConvertToolDialog.h"
 #include "ClassicHotkeysDialog.h"
 #include "ClassicIconColorDialog.h"
+#include "core/config/SettingsFieldOwnership.h"
 #include "core/config/ConfigManager.h"
 #include "core/ipc/SharedConstants.h"
 #include "core/Debug.h"
@@ -204,7 +205,8 @@ void ClassicSettingsDialog::CreateCompactControls() {
     int offset = Dpi(8);
     int gbX = Dpi(8);
 
-    CreateLabel(L"  Cơ bản", gbX + Dpi(6), Dpi(2) + offset, Dpi(90), Dpi(18), 2999);
+    CreateLabel(L"", gbX + Dpi(6), Dpi(2) + offset, Dpi(90), Dpi(kLabelHeight), 2999);
+    SetGroupTitle(L"  Cơ bản  ");
 
     int x1 = Dpi(kPadding);
     int y = Dpi(kPadding + 8) + offset;
@@ -216,7 +218,7 @@ void ClassicSettingsDialog::CreateCompactControls() {
     // Row 1: "Kieu go" and "Bang ma" side by side
     CreateLabel(L"Kiểu gõ", x1, y, colW, Dpi(kLabelHeight), IDC_STATIC_METHOD);
     CreateLabel(L"Bảng mã", col2X, y, colW, Dpi(kLabelHeight), IDC_STATIC_ENCODING);
-    y += Dpi(kLabelHeight + kRowGap);
+    y += Dpi(kLabelHeight + kLabelGap);
 
     comboMethod_ = CreateCombo(x1, y, colW - Dpi(24), Dpi(kComboHeight + 120), IDC_COMBO_METHOD);
     ComboBox_AddString(comboMethod_, L"Telex");
@@ -241,7 +243,7 @@ void ClassicSettingsDialog::CreateCompactControls() {
 
     // Row 2: "Phim tat"
     CreateLabel(L"Phím chuyển (Việt/Anh)", x1, y, contentW, Dpi(kLabelHeight), IDC_STATIC_SWITCHKEY);
-    y += Dpi(kLabelHeight + kRowGap);
+    y += Dpi(kLabelHeight + kLabelGap);
 
     int btnW = Dpi(55);
     int cx = x1;
@@ -263,7 +265,8 @@ void ClassicSettingsDialog::CreateCompactControls() {
     // Render "Tiếng bíp khi chuyển" right after the hotkey edit textbox
     for (size_t i = 0; i < kSettingsCount && i < kMaxControls; ++i) {
         if (wcscmp(kSettings[i].id, L"beep-sound") == 0) {
-            checkControls_[i] = CreateCheck(kSettings[i].label, cx + editW + Dpi(18), y, Dpi(130), Dpi(kControlHeight), kSettings[i].win32Id);
+            const int beepX = cx + editW + Dpi(18);
+            checkControls_[i] = CreateCheck(kSettings[i].label, beepX, y, x1 + contentW - beepX, Dpi(kControlHeight), kSettings[i].win32Id);
             break;
         }
     }
@@ -503,7 +506,8 @@ void ClassicSettingsDialog::CreateAdvancedControls() {
                 checkControls_[i] = CreateBtn(meta.label, cx, cy, colWidth, Dpi(kControlHeight), meta.win32Id);
             }
         } else if (meta.type == SettingType::Dropdown) {
-            int lblW = Dpi(115);
+            // The widest label of each column at 125%, where the font is relatively largest.
+            int lblW = Dpi(col == 0 ? 120 : 92);
             int comboW = colWidth - lblW - Dpi(4);
 
             HWND lbl = CreateLabel(meta.label, cx, cy + Dpi(4), lblW, Dpi(kControlHeight), 0);
@@ -558,7 +562,7 @@ void ClassicSettingsDialog::CreateAdvancedControls() {
         linkReportBug_ = CreateWindowExW(0, WC_LINK,
             L"<a href=\"https://github.com/phatMT97/VKey/issues\">Báo cáo lỗi</a>",
             WS_CHILD | WS_VISIBLE,
-            tcRc.right - Dpi(90), tcRc.bottom - Dpi(26), Dpi(80), Dpi(16),
+            tcRc.right - Dpi(90), tcRc.bottom - Dpi(26), Dpi(80), Dpi(kLabelHeight),
             hwnd_, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_LINK_REPORT_BUG)),
             hInstance_, nullptr);
     }
@@ -797,14 +801,24 @@ void ClassicSettingsDialog::SaveSettings() {
     SetTimer(hwnd_, kTimerDeferredSave, kDeferredSaveDelayMs, nullptr);
 }
 
+void ClassicSettingsDialog::RefreshFieldsEditedElsewhere() {
+    if (const auto disk = ConfigManager::LoadFromFile(ConfigManager::GetConfigPath())) {
+        TakeFieldsEditedElsewhere(config_, *disk);
+    }
+}
+
+void ClassicSettingsDialog::FlushPendingEdits() {
+    if (!configDirty_) return;
+    KillTimer(hwnd_, kTimerDeferredSave);
+    SaveToToml();
+}
+
 void ClassicSettingsDialog::SyncToSharedState() {
+    RefreshFieldsEditedElsewhere();
     if (sharedState_.IsConnected()) {
         SharedState state = sharedState_.Read();
         if (state.IsValid()) {
-            state.inputMethod = static_cast<uint8_t>(config_.inputMethod);
-            state.spellCheck = static_cast<uint8_t>(config_.GetSpellCheckLevel());
-            state.codeTable = static_cast<uint8_t>(config_.codeTable);
-            state.SetFeatureFlags(EncodeFeatureFlags(config_));
+            ApplyConfigToSharedState(state, config_);
             state.SetHotkey(hotkeyConfig_);
             state.configGeneration++;
             sharedState_.Write(state);
@@ -818,7 +832,9 @@ void ClassicSettingsDialog::SyncToSharedState() {
 
 void ClassicSettingsDialog::SaveToToml() {
     std::wstring path = ConfigManager::GetConfigPath();
-    if (!ConfigManager::SaveToFile(path, config_)) {
+    RefreshFieldsEditedElsewhere();
+    const bool saved = ConfigManager::SaveToFile(path, config_);
+    if (!saved) {
         NEXTKEY_LOG(L"[ClassicSettings] Failed to save typing config");
     }
     (void)ConfigManager::SaveHotkeyConfig(path, hotkeyConfig_);
@@ -826,17 +842,19 @@ void ClassicSettingsDialog::SaveToToml() {
     // SaveSystemConfig() writes the WHOLE [system] table. Everything in it is
     // ours: the metadata-driven fields were just collected from their controls,
     // and customColorV/E + floatingIconX/Y are set by this dialog's own
-    // sub-dialogs, which flush here immediately. The one exception is
-    // watchdogEnabled — toggled from the tray menu in the main process — so
-    // writing systemConfig_ straight through would silently revert that toggle
-    // whenever a Classic save lands after it. Re-read just that field.
+    // sub-dialogs, which flush here immediately. The exceptions are
+    // watchdogEnabled and browserExtensionEnabled — toggled from the tray menu in
+    // the main process — so writing systemConfig_ straight through would silently
+    // revert that toggle whenever a Classic save lands after it.
     SystemConfig systemToSave = systemConfig_;
     if (auto onDisk = ConfigManager::LoadSystemConfig(path)) {
         systemToSave.watchdogEnabled = onDisk->watchdogEnabled;
+        systemToSave.browserExtensionEnabled = onDisk->browserExtensionEnabled;
     }
     (void)ConfigManager::SaveSystemConfig(path, systemToSave);
 
-    configDirty_ = false;
+    configDirty_ = !saved;
+    if (!saved) SetTimer(hwnd_, kTimerDeferredSave, kDeferredSaveDelayMs, nullptr);
 
     if (sharedState_.IsConnected()) {
         SharedState state = sharedState_.Read();
@@ -916,6 +934,7 @@ void ClassicSettingsDialog::OnCommand(WPARAM wParam, LPARAM lParam) {
     switch (id) {
 
         case IDC_BTN_CLOSE:
+            FlushPendingEdits();
             DestroyWindow(hwnd_);
             return;
 
@@ -1121,6 +1140,8 @@ void ClassicSettingsDialog::OnCommand(WPARAM wParam, LPARAM lParam) {
 // ════════════════════════════════════════════════════════════════════
 
 void ClassicSettingsDialog::OnActionButton(uint16_t controlId) {
+    // Most of these open a dialog that edits the same TOML, and some reload it after.
+    FlushPendingEdits();
     switch (controlId) {
         case IDC_BTN_APP_OVERRIDES:
             ClassicAppOverridesDialog::Show(hInstance_, hwnd_, systemConfig_.forceLightTheme);
@@ -1386,10 +1407,7 @@ bool ClassicSettingsDialog::OnTsfAppsToggle(bool wantsEnabled) {
             ok = RegisterTsfElevated();
         }
         if (!ok || !IsTsfRegistered()) {
-            // No StringId exists yet for register-failure — Sciter also hardcodes VI here.
-            MessageBoxW(hwnd_,
-                L"Không thể đăng ký TSF.\nVui lòng chạy với quyền Administrator.",
-                L"VKey", MB_OK | MB_ICONWARNING);
+            MessageBoxW(hwnd_, S(StringId::TSF_REGISTER_FAILED), L"VKey", MB_OK | MB_ICONWARNING);
             return false;
         }
         // #109: add to user input list (InstallLayoutOrTip) + select now so
@@ -1461,10 +1479,27 @@ void ClassicSettingsDialog::RefreshLabels() {
     }
 
     // Compact section labels
-    SetDlgItemTextW(hwnd_, 2999, en ? L"  Basic  " : L"  Cơ bản  ");
+    SetGroupTitle(en ? L"  Basic  " : L"  Cơ bản  ");
     SetDlgItemTextW(hwnd_, IDC_STATIC_METHOD, en ? L"Input method" : L"Kiểu gõ");
     SetDlgItemTextW(hwnd_, IDC_STATIC_ENCODING, en ? L"Encoding" : L"Bảng mã");
     SetDlgItemTextW(hwnd_, IDC_STATIC_SWITCHKEY, en ? L"Switch key (V/E)" : L"Phím chuyển (Việt/Anh)");
+    SetWindowTextW(lblSpellCheckLevel_, en ? L"Spell check" : L"Kiểm tra chính tả");
+
+    // Combo boxes cannot rename an item: replace it and keep the selection.
+    auto setItem = [](HWND combo, int index, StringId text) {
+        const int selected = ComboBox_GetCurSel(combo);
+        ComboBox_DeleteString(combo, index);
+        ComboBox_InsertString(combo, index, S(text));
+        ComboBox_SetCurSel(combo, selected);
+    };
+    setItem(comboMethod_, 4, StringId::INPUT_METHOD_USER_DEFINED);
+    setItem(comboEncoding_, 3, StringId::MENU_UNICODE_COMPOUND);
+    setItem(comboEncoding_, 4, StringId::CODE_TABLE_CP1258);
+    setItem(comboSpellCheckLevel_, 0, StringId::SPELL_CHECK_OFF);
+    setItem(comboSpellCheckLevel_, 1, StringId::SPELL_CHECK_STANDARD);
+#if defined(VKEY_USE_RUST_ENGINE)
+    setItem(comboSpellCheckLevel_, 2, StringId::SPELL_CHECK_ADVANCED);
+#endif
 
     // Metadata-driven controls (checkboxes, buttons, dropdown labels)
     for (size_t i = 0; i < kSettingsCount && i < kMaxControls; ++i) {
@@ -1634,6 +1669,24 @@ HWND ClassicSettingsDialog::CreateBtn(const wchar_t* text, int x, int y, int w, 
     );
 }
 
+// The title hides the frame line behind it, so its box is only as wide as the
+// text. The spaces around the text are the gap to the line.
+void ClassicSettingsDialog::SetGroupTitle(const wchar_t* text) {
+    HWND title = GetDlgItem(hwnd_, 2999);
+    SetWindowTextW(title, text);
+
+    HDC hdc = GetDC(title);
+    HGDIOBJ oldFont = SelectObject(hdc, theme_.Fonts().bodyBold);
+    SIZE size{};
+    const BOOL measured = GetTextExtentPoint32W(hdc, text, static_cast<int>(wcslen(text)), &size);
+    SelectObject(hdc, oldFont);
+    ReleaseDC(title, hdc);
+    if (measured) {
+        SetWindowPos(title, nullptr, 0, 0, size.cx, Dpi(kLabelHeight),
+            SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+}
+
 void ClassicSettingsDialog::SetFontOnAllChildren() {
     EnumChildWindows(hwnd_, SetFontProc, reinterpret_cast<LPARAM>(this));
 }
@@ -1681,9 +1734,20 @@ LRESULT CALLBACK ClassicSettingsDialog::WndProc(HWND hwnd, UINT msg, WPARAM wPar
             self->OnCommand(wParam, lParam);
             return 0;
 
+        case WM_VKEY_FLUSH_CONFIG:
+            self->FlushPendingEdits();
+            return 0;
+
         case WM_VKEY_CONFIG_CHANGED:
             self->LoadSettings();
             self->PopulateControls();
+            return 0;
+
+        // Only this field: a full reload would drop edits still waiting to be saved.
+        case WM_VKEY_ICON_SETTINGS_CHANGED:
+            self->systemConfig_.runAsAdmin = ConfigManager::LoadSystemConfigOrDefault().runAsAdmin;
+            CheckDlgButton(hwnd, IDC_CHECK_RUN_ADMIN,
+                           self->systemConfig_.runAsAdmin ? BST_CHECKED : BST_UNCHECKED);
             return 0;
 
         case WM_UPDATE_BTN_STATE: {

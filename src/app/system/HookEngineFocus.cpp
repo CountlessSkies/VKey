@@ -180,6 +180,7 @@ void HookEngine::ReconcileModifierStateOnHookThread(bool gestureBoundary) noexce
     // Same-target focus noise (#273: capture tools firing FOREGROUND every
     // second) is not a gesture boundary; clearing here breaks double-tap.
     if (gestureBoundary) {
+        bsPhysicallyDown_ = false;
         modComboSeen_ = anyPhysicalModifier;
         otherKeyPressed_ = anyPhysicalModifier;
         for (int i = 0; i < kModCount; ++i) {
@@ -211,6 +212,12 @@ void HookEngine::ReconcileModifierStateOnHookThread(bool gestureBoundary) noexce
 void HookEngine::ApplyFocusOnHookThread(std::shared_ptr<const FocusClassification> cls) {
     VKEY_ASSERT_HOOK_THREAD();
     if (!cls || !cls->hwndOpaque) return;
+
+    // Same target formula as OnFocusChangedSyncOnWorker's spurious filter.
+    appliedFocusHwnd_.store(cls->hwndOpaque, std::memory_order_relaxed);
+    appliedFocusTarget_.store(
+        cls->focusedChildHwndOpaque != 0 ? cls->focusedChildHwndOpaque : cls->hwndOpaque,
+        std::memory_order_relaxed);
 
     const auto cfg = config_.load(std::memory_order_acquire);
 
@@ -347,6 +354,7 @@ void HookEngine::ApplyFocusOnHookThread(std::shared_ptr<const FocusClassificatio
     } else {
         focus_.InvalidateFocusCache();
     }
+    Output::Internal::InvalidateNativePrefixFocusCache();
 
     // CJK layout check — GetKeyboardLayout is kernel-cached, single µs.
     CheckLayoutChange();
@@ -401,16 +409,32 @@ void HookEngine::ApplyFocusOnHookThread(std::shared_ptr<const FocusClassificatio
         wasTsfAppFlag, wasExcludedApp, cfg->tsfApps,
         browserRoute_.load(std::memory_order_acquire));
 
-    isExcludedApp_.store(cls->isExcluded, std::memory_order_release);
     isTsfApp_.store(cls->isTsf, std::memory_order_release);
     isChatGatedApp_.store(cls->isChatGated, std::memory_order_release);
-    // Store forced-V cache flag at the SAME site as the others, BEFORE the
-    // browser restore and excluded/tsf early-returns below. This also ensures
-    // an app hard-V lock wins immediately over a remembered domain mode.
-    isForcedVnApp_.store(cls->isForcedVietnamese, std::memory_order_release);
-    if (cls->isForcedVietnamese) forcedVnPid_.store(cls->pid, std::memory_order_release);
+    // The V/E locks and the icon's view of TSF are the opposite case: they
+    // belong to the app the user is working in, so a helper window must leave
+    // them alone. They feed NotifyModeChange, the toggle gate and the
+    // smart-switch SAVE below; #40/#42 — a tray menu owned by an excluded
+    // app's hidden window flipped the icon to E, and a taskbar click from
+    // inside an excluded app got that app written into the smart-switch map.
+    // Covered by internal/tools/focus-replay; run it before reordering this
+    // block.
+    if (!cls->skipAppTracking) {
+        isRealAppTsf_.store(cls->isTsf, std::memory_order_release);
+        isExcludedApp_.store(cls->isExcluded, std::memory_order_release);
+        // Stored BEFORE the browser restore and the excluded/tsf early-returns
+        // below, so an app hard-V lock wins immediately over a remembered
+        // domain mode.
+        isForcedVnApp_.store(cls->isForcedVietnamese, std::memory_order_release);
+        if (cls->isForcedVietnamese) forcedVnPid_.store(cls->pid, std::memory_order_release);
+    }
     RefreshBrowserRouteOnHookThread(true, false);
-    const bool effectiveTsf = IsEffectiveTsf();
+    // Resolved from this window's own classification, not IsEffectiveTsf():
+    // on a helper window isExcludedApp_ still describes the previous real app.
+    const bool effectiveTsf = ResolveEffectiveTsf(
+        cls->isTsf, cls->isExcluded,
+        tsfFeatureEnabled_.load(std::memory_order_acquire),
+        browserRoute_.load(std::memory_order_acquire));
     const bool shouldActivateTsfProfile = ShouldActivateTsfProfileForFocus(
         tsfFocusActivationState_, effectiveTsf, cls->hwndOpaque, cls->pid);
 
@@ -437,7 +461,7 @@ void HookEngine::ApplyFocusOnHookThread(std::shared_ptr<const FocusClassificatio
                      effectiveTsf ? L"true" : L"false");
         }
         tsfModeCallback_(effectiveTsf, tsfReadonly,
-                         shouldActivateTsfProfile);
+                         shouldActivateTsfProfile, !cls->skipAppTracking);
     }
 
     if (cls->skipAppTracking) {
@@ -582,7 +606,7 @@ void HookEngine::ApplyFocusOnHookThread(std::shared_ptr<const FocusClassificatio
             currentMethod_.store(targetMethod, std::memory_order_release);
             TypingConfig engineConfig = *config_.load(std::memory_order_acquire);
             engineConfig.inputMethod = targetMethod;
-            engine_ = EngineFactory::Create(engineConfig);
+            RecreateEngine(engineConfig);
             HOOK_LOG(L"  AppOverride: inputMethod=%d for '%s'",
                      static_cast<int>(targetMethod),
                      focus_.LastRealExe().c_str());

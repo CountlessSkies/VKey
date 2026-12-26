@@ -4,11 +4,14 @@
 
 #pragma once
 
+#include <memory>
 #include <string>
 #include <string_view>
 #include <cstdint>
 
 namespace NextKey {
+
+class RustUserDictionarySnapshot;
 
 /// Abstract interface for input method engines (Telex, VNI, etc.)
 /// NFR7: No global state - all state is instance-based
@@ -47,8 +50,8 @@ public:
     /// composition (i.e. at the start of the current composing token/word, NOT
     /// immediately preceding the caret mid-composition).
     ///
-    /// For example, '.' protects identifier/domain suffixes like "draw.io" or "schema.bans"
-    /// by disabling Vietnamese composition and autocorrection for the entire token.
+    /// For example, '.' keeps spell correction off identifier/domain suffixes like
+    /// "draw.io" for the entire token. Composition is unaffected, so "TP.Hồ" still composes.
     /// The host must retain this boundary throughout the entire composition of the token.
     virtual void SetPrecedingBoundary(wchar_t boundary) { (void)boundary; }
 
@@ -112,6 +115,14 @@ public:
     /// restored to the intended Vietnamese word). Cleared by the next
     /// commit. Default false for engines without a correction concept.
     [[nodiscard]] virtual bool LastCommitWasCorrected() const { return false; }
+
+    /// Attach a precompiled user dictionary. Null clears it. Returns false when
+    /// the engine has no dictionary support or a word is being composed.
+    [[nodiscard]] virtual bool SetUserDictionary(
+        const std::shared_ptr<const RustUserDictionarySnapshot>& snapshot) {
+        (void)snapshot;
+        return false;
+    }
 };
 
 }  // namespace NextKey

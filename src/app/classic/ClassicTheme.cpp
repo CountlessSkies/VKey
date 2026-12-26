@@ -174,6 +174,15 @@ static LRESULT CALLBACK CheckboxSubclassProc(HWND hWnd, UINT msg, WPARAM wParam,
         EndPaint(hWnd, &ps);
         return 0; // Handled
     }
+    if (msg == WM_ENABLE && th) {
+        // The button class repaints itself straight to the window DC on
+        // WM_ENABLE, bypassing WM_PAINT, which leaves a native checkbox where
+        // DrawCheckbox's one should be (#266). The enabled state already lives
+        // in WS_DISABLED, so skipping the class proc loses nothing but that paint.
+        LRESULT result = DefWindowProcW(hWnd, msg, wParam, lParam);
+        InvalidateRect(hWnd, nullptr, FALSE);
+        return result;
+    }
     return DefSubclassProc(hWnd, msg, wParam, lParam);
 }
 
@@ -236,11 +245,11 @@ static LRESULT CALLBACK ComboSubclassProc(HWND hWnd, UINT msg, WPARAM wParam, LP
             GetWindowTextW(hWnd, text, 256);
             RECT textRc = rc;
             textRc.left += Classic::DpiScale(10, dpi);
-            textRc.right -= Classic::DpiScale(28, dpi); // make room for arrow
+            textRc.right -= Classic::DpiScale(22, dpi); // make room for arrow
             SetBkMode(hdc, TRANSPARENT);
             SetTextColor(hdc, th->Colors().text);
             SelectObject(hdc, th->Fonts().body);
-            DrawTextW(hdc, text, -1, &textRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            DrawTextW(hdc, text, -1, &textRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
         }
 
         EndPaint(hWnd, &ps);

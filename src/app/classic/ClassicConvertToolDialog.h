@@ -29,6 +29,7 @@ private:
     void RefreshHotkeyDisplay();
     void DoConvert();
     void BrowseFile(bool isSource);
+    [[nodiscard]] static std::wstring SelectedFile(HWND edit);
     void UpdateFileMode();
 
     static LRESULT CALLBACK WndProc(HWND, UINT, WPARAM, LPARAM);
@@ -40,6 +41,7 @@ private:
     static constexpr int kRowH = 24;
     static constexpr int kRowGap = 4;
     static constexpr int kBtnHeight = 28;
+    static constexpr int kEncodingLabelWidth = 108;
 
     HWND hwnd_ = nullptr;
     HINSTANCE hInstance_ = nullptr;

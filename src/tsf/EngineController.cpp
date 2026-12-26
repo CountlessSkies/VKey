@@ -48,6 +48,16 @@ bool IsCompartmentSet(ITfCompartmentMgr* manager, REFGUID guid) {
         && value.vt == VT_I4 && value.lVal != 0;
 }
 
+// The DLL lives inside one host process, so the answer never changes.
+[[nodiscard]] bool HostDuplicatesRevive() noexcept {
+    static const bool isAffectedHost = [] {
+        wchar_t path[MAX_PATH] = {0};
+        const DWORD length = GetModuleFileNameW(nullptr, path, MAX_PATH);
+        return NextKey::HostDuplicatesRevivedWord(std::wstring_view(path, length));
+    }();
+    return isAffectedHost;
+}
+
 class TsfCaseMapper final : public NextKey::Macro::CaseMapper {
 public:
     void Upper(wchar_t* buffer, std::size_t count) const override {
@@ -62,6 +72,14 @@ public:
         }
     }
 };
+
+#ifdef VKEY_USE_RUST_ENGINE
+/// Only the Rust engine reads the user dictionary, and compiling one loads its DLL
+/// into the host app.
+bool NeedsUserDictionary(bool spellSuggestEnabled) {
+    return spellSuggestEnabled && NextKey::RustInputEngine::LibraryAvailable();
+}
+#endif
 
 bool DecodeWireExclusions(
     const NextKey::Wire::LexiconWireView& view,
@@ -175,6 +193,7 @@ EngineController::~EngineController() {
 void EngineController::ClearPendingRevive() {
     pendingReviveRange_.Release();
     pendingReviveWord_.clear();
+    pendingReviveBoundary_ = L'\0';
 }
 
 bool EngineController::PrepareBackspaceRevive(ITfContext* pContext) {
@@ -186,8 +205,7 @@ bool EngineController::PrepareBackspaceRevive(ITfContext* pContext) {
     if (contextBlocked_) return false;
     if (engine_->Count() > 0) return false;
     // Scintilla (Notepad++) doesn't support ITfRange backward scan.
-    // Chromium/Electron (Chrome_WidgetWin) duplicates committed words on range composition (#245).
-    if (isScintillaApp_ || isChromiumApp_) return false;
+    if (isScintillaApp_ || HostDuplicatesRevive()) return false;
 
     // Step 1: READ preceding word via sync edit session.
     auto* pSession = new ReadPrecedingWordEditSession(pContext);
@@ -199,6 +217,7 @@ bool EngineController::PrepareBackspaceRevive(ITfContext* pContext) {
     CComPtr<ITfRange> pRange;
     if (SUCCEEDED(hr) && SUCCEEDED(hrSession) && pSession->Found()) {
         word = pSession->Word();
+        pendingReviveBoundary_ = pSession->Boundary();
         pRange.Attach(pSession->DetachRange());  // ownership transfer, no extra AddRef
     }
     pSession->Release();
@@ -496,24 +515,40 @@ bool EngineController::HandleKey(ITfContext* pContext, UINT vkCode) {
         if (HasMacroUndo()) {
             return UndoMacro(pContext);
         }
+        // A revive is only ever armed with an empty engine. One whose key-down
+        // never arrived (the host ran the test phase alone) would otherwise be
+        // spent on this Backspace: it would rewrite the old committed word and
+        // drop the word being composed now.
+        if (HasPendingRevive() && engine_->Count() > 0) {
+            ClearPendingRevive();
+        }
         // Revive path: engine was pre-seeded in OnTestKeyDown via
         // PrepareBackspaceRevive (and passed the English-word gate). Wire up
         // composition covering the cached range, then apply backspace.
         if (HasPendingRevive()) {
             if (IsMacroTrackingEnabled()) {
+                // This branch pops the raw buffer itself instead of going
+                // through TrackMacroBackspace(), which normally lifts the
+                // post-undo suppression.
+                macroUndoSuppressed_ = false;
+                ConsumeRevivedMacroPrefix(pendingReviveWord_);
                 const std::wstring raw = MatchingRawForCommittedWord(pendingReviveWord_);
                 const std::wstring_view word = !raw.empty() ? raw : pendingReviveWord_;
                 rawMacroBuffer_ = Macro::RawBufferForRevive(rawMacroBuffer_, word);
                 wasFirstCharAutoCapped_ = false;
                 if (!rawMacroBuffer_.empty()) {
                     rawMacroBuffer_.pop_back();
-                    if (rawMacroBuffer_.empty()) ClearMacroTracking();
+                    if (rawMacroBuffer_.empty()) ClearMacroWordTracking();
                 }
+            }
+            if (macroUndoTail_.Active()) {
+                macroUndoTail_.RemoveWord(pendingReviveWord_.size());
+                macroUndoKeyRevived_ = true;
             }
             auto* pSession = new ReviveCompositionEditSession(
                 pContext, &compositionMgr_, engine_.get(),
                 pendingReviveWord_, pendingReviveRange_,
-                MatchingRawForCommittedWord(pendingReviveWord_));
+                MatchingRawForCommittedWord(pendingReviveWord_), pendingReviveBoundary_);
             RequestEditSession(pContext, pSession);
             pSession->Release();
             ClearPendingRevive();
@@ -562,6 +597,7 @@ bool EngineController::HandleKey(ITfContext* pContext, UINT vkCode) {
             pContext->RequestEditSession(clientId_, pInspect, TF_ES_SYNC | TF_ES_READ, &hrSession);
 
             std::wstring word = pInspect->Word();
+            const wchar_t wordBoundary = pInspect->Boundary();
             CComPtr<ITfRange> wordRange;
             wordRange.Attach(pInspect->DetachWordRange());
             bool shouldAutoCap = pInspect->ShouldAutoCap();
@@ -575,8 +611,7 @@ bool EngineController::HandleKey(ITfContext* pContext, UINT vkCode) {
             // "test" + "er" → "testẻ" instead of "tester". The BS path keeps its
             // gate: reviving there is followed by Backspace(), which re-renders a
             // raw replay as Vietnamese ("tester" → "tết").
-            // Chromium/Electron duplicates committed words on range composition (#245).
-            if (!isChromiumApp_ && !word.empty() && wordRange) {
+            if (!HostDuplicatesRevive() && !word.empty() && wordRange) {
                 auto tempEngine = EngineFactory::Create(activeConfig_);
                 if (tempEngine && tempEngine->SeedFromText(word)) {
                     // Raw replay over glyph-seeding: SeedFromText loses which key
@@ -585,7 +620,7 @@ bool EngineController::HandleKey(ITfContext* pContext, UINT vkCode) {
                     // "Tẻ" under the Rust engine instead of escaping to "TeR").
                     auto* pRevive = new ReviveAndTypeEditSession(
                         pContext, &compositionMgr_, engine_.get(), word, wordRange, ch, upper,
-                        MatchingRawForCommittedWord(word));
+                        MatchingRawForCommittedWord(word), wordBoundary);
                     RequestEditSession(pContext, pRevive);
                     // A refused revive (host wouldn't compose over committed text,
                     // or TF_ES_SYNC was denied) leaves the document untouched, so
@@ -595,7 +630,12 @@ bool EngineController::HandleKey(ITfContext* pContext, UINT vkCode) {
                     const bool revived = pRevive->Revived();
                     pRevive->Release();
                     if (revived) {
+                        if (macroUndoTail_.Active()) {
+                            macroUndoTail_.RemoveWord(word.size());
+                            macroUndoKeyRevived_ = true;
+                        }
                         if (IsMacroTrackingEnabled()) {
+                            ConsumeRevivedMacroPrefix(word);
                             std::wstring seeded = Macro::RawBufferForRevive(rawMacroBuffer_, word);
                             if (seeded != rawMacroBuffer_) {
                                 rawMacroBuffer_ = std::move(seeded);
@@ -694,7 +734,9 @@ void EngineController::Commit(ITfContext* pContext) {
     engine_->Reset();
     engine_->SetPrecedingBoundary(L'\0');
     digitLedWord_ = false;
-    ClearMacroTracking();
+    ClearMacroWordTracking();
+    // The key that forced this commit still has to be settled by OnMacroUndoKey.
+    macroUndoTail_.Append(Macro::UndoTail::Unit::Word, committed.size());
 
     TSF_LOG(L"Commit called, text='%ls'", committed.c_str());
 
@@ -736,7 +778,21 @@ void EngineController::CommitWithChar(ITfContext* pContext, wchar_t appendChar) 
         engine_->SetPrecedingBoundary(L'\0');
     }
     digitLedWord_ = false;
+    if (macroCrossCommit_) {
+        committedMacroText_ += committed;
+    }
     ClearMacroTrackingAfterCommit();
+
+    if (macroUndoTail_.Active()) {
+        using Unit = Macro::UndoTail::Unit;
+        const bool hasChar = appendChar != L'\0';
+        macroUndoTail_.Append(Unit::Word, committed.size() - (hasChar ? 1 : 0));
+        if (appendChar == L' ') macroUndoTail_.Append(Unit::Space);
+        else if (appendChar == L',') macroUndoTail_.Append(Unit::Comma);
+        else if (appendChar == L'.') macroUndoTail_.Append(Unit::Period);
+        else if (hasChar) ResetMacroUndo();
+        macroUndoKeyAccounted_ = hasChar;
+    }
 
     TSF_LOG(L"CommitWithChar called, text='%ls'", committed.c_str());
 
@@ -852,14 +908,44 @@ bool EngineController::HasMacroContextCandidate() const noexcept {
 
 void EngineController::ClearMacroTracking() noexcept {
     ResetMacroUndo();
+    macroUndoGuard_.Clear();
+    ClearMacroWordTracking();
+}
+
+void EngineController::ClearMacroWordTracking() noexcept {
     macroUndoSuppressed_ = false;
     rawMacroBuffer_.clear();
+    committedMacroText_.clear();
     wasFirstCharAutoCapped_ = false;
     macroCrossCommit_ = false;
 }
 
 void EngineController::ClearMacroTrackingAfterCommit() noexcept {
-    if (!macroCrossCommit_) ClearMacroTracking();
+    if (!macroCrossCommit_) ClearMacroWordTracking();
+}
+
+void EngineController::ConsumeRevivedMacroPrefix(std::wstring_view word) noexcept {
+    if (!macroCrossCommit_) return;
+    if (!word.empty() && committedMacroText_.ends_with(word)) {
+        committedMacroText_.erase(committedMacroText_.size() - word.size());
+        if (committedMacroText_.empty()) macroCrossCommit_ = false;
+    } else {
+        committedMacroText_.clear();
+        macroCrossCommit_ = false;
+    }
+}
+
+void EngineController::EnterMacroCrossCommit(wchar_t boundary) {
+    if (!engine_ || engine_->Count() == 0) {
+        // English mode commits no words into committedMacroText_, so on the
+        // first boundary the segment typed so far exists only in the raw buffer.
+        if (!vietnameseMode_ && !macroCrossCommit_) {
+            committedMacroText_ = rawMacroBuffer_;
+        } else {
+            committedMacroText_ += boundary;
+        }
+    }
+    macroCrossCommit_ = true;
 }
 
 void EngineController::TrackMacroCharacter(wchar_t ch) {
@@ -867,7 +953,10 @@ void EngineController::TrackMacroCharacter(wchar_t ch) {
 
     macroUndoSuppressed_ = false;
     rawMacroBuffer_ += ch;
-    if (rawMacroBuffer_.size() > kMaxRawMacroBuffer) ClearMacroTracking();
+    if (!vietnameseMode_ && macroCrossCommit_) {
+        committedMacroText_ += ch;
+    }
+    if (rawMacroBuffer_.size() > kMaxRawMacroBuffer) ClearMacroWordTracking();
 }
 
 void EngineController::TrackMacroBackspace() noexcept {
@@ -875,7 +964,15 @@ void EngineController::TrackMacroBackspace() noexcept {
 
     macroUndoSuppressed_ = false;
     rawMacroBuffer_.pop_back();
-    if (rawMacroBuffer_.empty()) ClearMacroTracking();
+    if (macroCrossCommit_ && (!engine_ || engine_->Count() == 0)) {
+        if (!committedMacroText_.empty()) {
+            committedMacroText_.pop_back();
+        } else {
+            ClearMacroWordTracking();
+            return;
+        }
+    }
+    if (rawMacroBuffer_.empty()) ClearMacroWordTracking();
 }
 
 bool EngineController::ReplacePrecedingText(ITfContext* pContext,
@@ -959,6 +1056,7 @@ Macro::MacroPlan EngineController::EvaluateMacroPlan(const std::wstring& rawBuff
         .wasFirstCharAutoCapped = wasFirstCharAutoCapped_,
         .triggerChar = triggerChar,
         .clipboardThreshold = kMacroClipboardThreshold,
+        .committedMacroText = committedMacroText_,
     };
     return Macro::Plan(inputs, caseMapper);
 }
@@ -987,11 +1085,11 @@ EngineController::MacroResult EngineController::HandleMacroTrigger(
     ITfContext* pContext, UINT vkCode, wchar_t triggerChar) {
     if (!Macro::IsCommitTrigger(vkCode)) return MacroResult::NoMatch;
     if (macroUndoSuppressed_) {
-        ClearMacroTracking();
+        ClearMacroWordTracking();
         return MacroResult::NoMatch;
     }
     if (!IsMacroTrackingEnabled()) {
-        ClearMacroTracking();
+        ClearMacroWordTracking();
         return MacroResult::NoMatch;
     }
 
@@ -1003,11 +1101,11 @@ EngineController::MacroResult EngineController::HandleMacroTrigger(
             rawMacroBuffer_.pop_back();
             if (keep) {
                 rawMacroBuffer_ += L' ';
-                macroCrossCommit_ = true;
+                EnterMacroCrossCommit(L' ');
                 return MacroResult::NoMatch;
             }
         }
-        ClearMacroTracking();
+        ClearMacroWordTracking();
         return MacroResult::NoMatch;
     }
 
@@ -1021,7 +1119,7 @@ EngineController::MacroResult EngineController::HandleMacroTrigger(
     if (haveTrackedCandidate && triggerChar > L' ') {
         rawMacroBuffer_ += triggerChar;
         if (rawMacroBuffer_.size() > kMaxRawMacroBuffer) {
-            ClearMacroTracking();
+            ClearMacroWordTracking();
             return MacroResult::NoMatch;
         }
     }
@@ -1036,6 +1134,7 @@ EngineController::MacroResult EngineController::HandleMacroTrigger(
     if (!plan.matched) {
         if (auto match = LookupMacroInContext(pContext, triggerChar)) {
             plan = match->plan;
+            committedMacroText_.clear();
             macroCrossCommit_ = true;
         }
     }
@@ -1047,24 +1146,27 @@ EngineController::MacroResult EngineController::HandleMacroTrigger(
             rawMacroBuffer_.pop_back();
             if (keep) {
                 rawMacroBuffer_ += L' ';
-                macroCrossCommit_ = true;
+                EnterMacroCrossCommit(L' ');
                 return MacroResult::NoMatch;
             }
-        } else if (triggerChar > L' '
+        } else if (haveTrackedCandidate && triggerChar > L' '
                    && !(IsEngineDigitKey(vkCode) && engine_ && engine_->Count() > 0)) {
             // A later boundary can still match a punctuation-containing key.
-            macroCrossCommit_ = true;
+            // With nothing tracked there is no candidate to extend: entering
+            // cross-commit would make the next shortcut erase this punctuation.
+            EnterMacroCrossCommit(triggerChar);
             return MacroResult::NoMatch;
         }
 
-        ClearMacroTracking();
+        ClearMacroWordTracking();
         return MacroResult::NoMatch;
     }
 
     const std::wstring previousComposition = engine_ ? engine_->Peek() : std::wstring{};
     const auto expected = Macro::ReplacementDocumentText(
-        plan, previousComposition, macroCrossCommit_, triggerChar);
+        plan, previousComposition, macroCrossCommit_, triggerChar, committedMacroText_);
     std::wstring replacement = Macro::ExpandEscapesForClipboard(plan.expansion);
+    const std::size_t expansionLength = replacement.size();
     bool eatTrigger = plan.isPartOfMacro;
     if (!eatTrigger && (vkCode == VK_SPACE || triggerChar > L' ')) {
         replacement += (vkCode == VK_SPACE) ? L' ' : triggerChar;
@@ -1096,16 +1198,19 @@ EngineController::MacroResult EngineController::HandleMacroTrigger(
 
     engine_->Reset();
     digitLedWord_ = false;
-    ClearMacroTracking();
+    ClearMacroWordTracking();
     ResetCommitUndo();
 
-    if (activeConfig_.macroUndoOnBackspace && !plan.shortcut.empty()
+    // Evaluated for every expansion: the guard is one-shot.
+    const bool rearmBlocked = macroUndoGuard_.ConsumeBlocks(plan.shortcut);
+    if (activeConfig_.macroUndoOnBackspace && !plan.shortcut.empty() && !rearmBlocked
         && (vkCode == VK_SPACE || triggerChar > L' ')) {
         macroUndoState_.shortcut = std::move(plan.shortcut);
-        macroUndoState_.expansion = replacement;
-        macroUndoState_.expansionLength = replacement.size();
-        macroUndoState_.timestamp = GetTickCount();
-        macroUndoState_.active = true;
+        // The trigger character went into the document with `replacement`, but
+        // the undo only covers the expansion: the trigger is deleted first.
+        macroUndoState_.expansion = replacement.substr(0, expansionLength);
+        macroUndoState_.expansionLength = expansionLength;
+        macroUndoTail_.Arm(/*hasTrailingTrigger=*/replacement.size() > expansionLength);
     } else {
         ResetMacroUndo();
     }
@@ -1126,17 +1231,49 @@ bool EngineController::UndoMacro(ITfContext* pContext) {
         TSF_LOG(L"UndoMacro: ReplacePrecedingText failed");
         return false;
     }
+    macroUndoGuard_.NoteUndone(shortcut);
     rawMacroBuffer_ = shortcut;
+    committedMacroText_ = shortcut;
     macroCrossCommit_ = true;
     macroUndoSuppressed_ = true;
     TSF_LOG(L"UndoMacro: restored shortcut '%ls'", shortcut.c_str());
     return true;
 }
 
+bool EngineController::ConfirmMacroUndoTarget(ITfContext* pContext) {
+    const std::wstring& expansion = macroUndoState_.expansion;
+    if (expansion.empty()) {
+        ResetMacroUndo();
+        return false;
+    }
+    // Longer than one read: UndoMacro's own check under the write lock decides.
+    if (expansion.size() > static_cast<std::size_t>(ReadPrecedingCharsEditSession::MAX_CHARS)) {
+        return true;
+    }
+    const std::wstring text =
+        ReadPrecedingTextFromContext(pContext, static_cast<LONG>(expansion.size()));
+    if (text.empty()) return true;  // host exposes no readable document
+    if (text.ends_with(expansion)) return true;
+    TSF_LOG(L"ConfirmMacroUndoTarget: expansion no longer before the caret");
+    ResetMacroUndo();
+    return false;
+}
+
+void EngineController::OnMacroUndoKey(Macro::TailKeyEvent key) noexcept {
+    macroUndoGuard_.OnKey(key.kind);
+    const bool accounted = macroUndoKeyAccounted_;
+    key.revived = macroUndoKeyRevived_;
+    macroUndoKeyAccounted_ = false;
+    macroUndoKeyRevived_ = false;
+    if (accounted) return;
+    const bool wasActive = macroUndoTail_.Active();
+    macroUndoTail_.OnKey(key);
+    if (wasActive && !macroUndoTail_.Active()) ResetMacroUndo();
+}
+
 void EngineController::DetectScintillaApp() {
-    // Cache Scintilla & Chromium detection — called on context change, not per-keystroke.
+    // Cache Scintilla detection — called on context change, not per-keystroke.
     isScintillaApp_ = false;
-    isChromiumApp_ = false;
 
     HWND hwnd = GetForegroundWindow();
     if (hwnd == nullptr) return;
@@ -1147,10 +1284,6 @@ void EngineController::DetectScintillaApp() {
             isScintillaApp_ = true;
             return;
         }
-        if (wcsstr(className, L"Chrome_WidgetWin") != nullptr) {
-            isChromiumApp_ = true;
-            return;
-        }
     }
 
     HWND hwndFocus = GetFocus();
@@ -1158,10 +1291,6 @@ void EngineController::DetectScintillaApp() {
         if (GetClassNameW(hwndFocus, className, 256) > 0) {
             if (wcsstr(className, L"Scintilla") != nullptr) {
                 isScintillaApp_ = true;
-                return;
-            }
-            if (wcsstr(className, L"Chrome_WidgetWin") != nullptr) {
-                isChromiumApp_ = true;
                 return;
             }
         }
@@ -1291,20 +1420,26 @@ void EngineController::RefreshUserDictionarySnapshot(uint32_t epoch,
             return;
         }
 
+        const bool wireSpellSuggest =
+            (wireView_.header->flags & Wire::LexiconWireFlags::SPELL_SUGGEST_ENABLED) != 0;
+
         // Compile user dictionary snapshot first (no global side-effect).
         // This must happen BEFORE SetSpellExclusionsFromUtf16 because that call
         // mutates process-global state immediately. If we applied exclusions first
         // and the dict compile then failed, TSF would hold new exclusions + old
         // dictionary — a torn lexicon state violating the atomic-update contract.
-        auto newSnapshot = RustInputEngine::CreateUserDictionaryFromUtf16(
-            wireView_.userDictBuf,
-            wireView_.userDictUnits);
-        if (!newSnapshot) {
-            // Rust compile failed (malformed wire data or OOM): keep reload pending (fail-stale).
-            // Exclusions have NOT been touched yet — state remains fully consistent.
-            TSF_LOG(L"UserDictionary: CreateUserDictionaryFromUtf16 returned nullptr — retaining reload flag");
-            wireReader_.ResetCachedIdentity();
-            return;
+        std::shared_ptr<const RustUserDictionarySnapshot> newSnapshot;
+        if (NeedsUserDictionary(wireSpellSuggest)) {
+            newSnapshot = RustInputEngine::CreateUserDictionaryFromUtf16(
+                wireView_.userDictBuf,
+                wireView_.userDictUnits);
+            if (!newSnapshot) {
+                // Rust compile failed (malformed wire data or OOM): keep reload pending (fail-stale).
+                // Exclusions have NOT been touched yet — state remains fully consistent.
+                TSF_LOG(L"UserDictionary: CreateUserDictionaryFromUtf16 returned nullptr — retaining reload flag");
+                wireReader_.ResetCachedIdentity();
+                return;
+            }
         }
 
         std::vector<std::wstring> wireExclusions;
@@ -1314,24 +1449,10 @@ void EngineController::RefreshUserDictionarySnapshot(uint32_t epoch,
             return;
         }
 
-        if (!pendingConfig_) pendingConfig_ = activeConfig_;
-        const bool wireSpellSuggest =
-            (wireView_.header->flags & Wire::LexiconWireFlags::SPELL_SUGGEST_ENABLED) != 0;
-        if (pendingConfig_->spellSuggestEnabled != wireSpellSuggest) {
-            pendingConfig_->spellSuggestEnabled = wireSpellSuggest;
-            engineNeedsRecreate_ = true;
-        }
-        if (pendingConfig_->spellExclusions != wireExclusions) {
-            pendingConfig_->spellExclusions = std::move(wireExclusions);
-            engineNeedsRecreate_ = true;
-        }
-
-        // Both payloads are now staged. Engine construction applies exclusions
+        // Both payloads are staged together. Engine construction applies exclusions
         // under RustInputEngine's process-global lock at the promotion boundary,
         // so it cannot overwrite the wire exclusions with stale config values.
-        pendingUserDictionary_ = std::move(newSnapshot);
-        pendingLexiconSnapshot_ = true;
-        userDictionaryNeedsReload_ = false;
+        StageLexiconSnapshot(wireSpellSuggest, std::move(wireExclusions), std::move(newSnapshot));
         TSF_LOG(L"UserDictionary: wire reload succeeded gen=%llu entries=%u units=%u",
                 static_cast<unsigned long long>(wireView_.header->generation),
                 static_cast<unsigned>(wireView_.header->userDictWordCount),
@@ -1351,20 +1472,12 @@ void EngineController::RefreshUserDictionarySnapshot(uint32_t epoch,
         return;
     }
     const auto diskConfig = ConfigManager::LoadFromFile(configPath);
-    auto loaded = RustInputEngine::LoadUserDictionary(configPath);
-    if (diskConfig && loaded.Succeeded()) {
-        if (!pendingConfig_) pendingConfig_ = activeConfig_;
-        if (pendingConfig_->spellSuggestEnabled != diskConfig->spellSuggestEnabled) {
-            pendingConfig_->spellSuggestEnabled = diskConfig->spellSuggestEnabled;
-            engineNeedsRecreate_ = true;
-        }
-        if (pendingConfig_->spellExclusions != diskConfig->spellExclusions) {
-            pendingConfig_->spellExclusions = diskConfig->spellExclusions;
-            engineNeedsRecreate_ = true;
-        }
-        pendingUserDictionary_ = std::move(loaded.snapshot);
-        pendingLexiconSnapshot_ = true;
-        userDictionaryNeedsReload_ = false;
+    const bool needsDictionary = diskConfig && NeedsUserDictionary(diskConfig->spellSuggestEnabled);
+    RustUserDictionaryLoadResult loaded;
+    if (needsDictionary) loaded = RustInputEngine::LoadUserDictionary(configPath);
+    if (diskConfig && (!needsDictionary || loaded.Succeeded())) {
+        StageLexiconSnapshot(diskConfig->spellSuggestEnabled, diskConfig->spellExclusions,
+                             std::move(loaded.snapshot));
         TSF_LOG(L"UserDictionary: disk locked reload succeeded path='%ls' generation=%u",
                 configPath.c_str(), static_cast<unsigned>(generation));
     } else {
@@ -1375,13 +1488,33 @@ void EngineController::RefreshUserDictionarySnapshot(uint32_t epoch,
     }
 }
 
+void EngineController::StageLexiconSnapshot(
+    bool spellSuggestEnabled, std::vector<std::wstring> spellExclusions,
+    std::shared_ptr<const RustUserDictionarySnapshot> dictionary) {
+    if (!pendingConfig_) pendingConfig_ = activeConfig_;
+    if (pendingConfig_->spellSuggestEnabled != spellSuggestEnabled) {
+        pendingConfig_->spellSuggestEnabled = spellSuggestEnabled;
+        engineNeedsRecreate_ = true;
+    }
+    if (pendingConfig_->spellExclusions != spellExclusions) {
+        pendingConfig_->spellExclusions = std::move(spellExclusions);
+        engineNeedsRecreate_ = true;
+    }
+    pendingUserDictionary_ = std::move(dictionary);
+    if (!engineNeedsRecreate_ && !pendingUserDictionary_) {
+        // Nothing for TryPromotePendingConfig() to do, so nothing may stay staged.
+        pendingConfig_.reset();
+    }
+    pendingLexiconSnapshot_ = pendingConfig_.has_value();
+    userDictionaryNeedsReload_ = false;
+}
+
 bool EngineController::TryAttachUserDictionary() {
     if (!engine_ || !CanPromotePendingConfig() || !pendingUserDictionary_
         || !EngineFactory::WillUseRustEngine(activeConfig_)) {
         return false;
     }
-    const bool attached = static_cast<RustInputEngine*>(engine_.get())
-                              ->SetUserDictionary(pendingUserDictionary_);
+    const bool attached = engine_->SetUserDictionary(pendingUserDictionary_);
     if (attached) {
         activeUserDictionary_ = std::move(pendingUserDictionary_);
         if (!pendingConfig_ && !userDictionaryNeedsReload_) {
@@ -1430,6 +1563,23 @@ void EngineController::ReloadMacros(uint8_t generation) {
     spaceMacroKeys_.clear();
     macroPrefixIndex_ = MacroPrefixIndex{};
     maxMacroKeyLen_ = 0;
+
+    // The custom keymap lives only in TOML too, and applies with macros off.
+    const TypingConfig& latestConfig = pendingConfig_ ? *pendingConfig_ : activeConfig_;
+    if (latestConfig.customKeyMap != diskConfig->customKeyMap) {
+        if (!pendingConfig_) pendingConfig_ = activeConfig_;
+        pendingConfig_->customKeyMap = diskConfig->customKeyMap;
+        engineNeedsRecreate_ = true;
+    }
+#ifndef VKEY_USE_RUST_ENGINE
+    // Builds with the Rust engine receive the exclusions with the lexicon snapshot.
+    if (latestConfig.spellExclusions != diskConfig->spellExclusions) {
+        if (!pendingConfig_) pendingConfig_ = activeConfig_;
+        pendingConfig_->spellExclusions = diskConfig->spellExclusions;
+        engineNeedsRecreate_ = true;
+    }
+#endif
+
     if (!activeConfig_.macroEnabled && (!pendingConfig_ || !pendingConfig_->macroEnabled)) return;
 
     // Trigger choices live only in TOML; SharedState carries feature bits.
@@ -1523,9 +1673,8 @@ void EngineController::ApplySharedState(const SharedState& state,
     vietnameseMode_ = (state.flags & SharedFlags::VIETNAMESE_MODE) != 0;
     convertConfig_ = state.GetConvertConfig();
 
-    // Validate inputMethod (valid range: 0–2) before casting to enum
     InputMethod newMethod = InputMethod::Telex;  // safe default
-    if (state.inputMethod <= 2) {
+    if (state.inputMethod <= static_cast<uint8_t>(InputMethod::UserDefined)) {
         newMethod = static_cast<InputMethod>(state.inputMethod);
     } else {
         TSF_LOG(L"[EngineController] Invalid inputMethod %d from shared state, using Telex",
@@ -1538,7 +1687,9 @@ void EngineController::ApplySharedState(const SharedState& state,
         optimizeLevel = state.optimizeLevel;
     }
 
-    TypingConfig newConfig = activeConfig_;
+    // A pending config may already hold fields that were read from TOML and that the
+    // shared state does not carry (custom keymap, exclusions, macro triggers).
+    TypingConfig newConfig = pendingConfig_ ? *pendingConfig_ : activeConfig_;
     newConfig.inputMethod = newMethod;
     newConfig.SetSpellCheckLevel(static_cast<SpellCheckLevel>(state.spellCheck));
     newConfig.optimizeLevel = optimizeLevel;
@@ -1639,8 +1790,7 @@ bool EngineController::TryPromotePendingConfig() {
             const auto& snapshot = pendingUserDictionary_ ? pendingUserDictionary_
                                                           : activeUserDictionary_;
             if (snapshot) {
-                const bool attached = static_cast<RustInputEngine*>(engine_.get())
-                                          ->SetUserDictionary(snapshot);
+                const bool attached = engine_->SetUserDictionary(snapshot);
                 if (attached && pendingUserDictionary_) {
                     activeUserDictionary_ = std::move(pendingUserDictionary_);
                 }
@@ -1779,7 +1929,6 @@ void EngineController::ResetCommitUndo() noexcept {
 
 void EngineController::OnNonRestoreKey() noexcept {
     if (commitUndoState_ != CommitUndoState::Idle) ResetCommitUndo();
-    ResetMacroUndo();
 }
 
 bool EngineController::TryRestoreLastCommitRaw(ITfContext* pContext) {

@@ -2,10 +2,14 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 #include "ClassicTsfAppsDialog.h"
+#include "ClassicModal.h"
 #include "core/config/ConfigManager.h"
 #include "core/CrashLog.h"
 #include "app/helpers/AppHelpers.h"
+#include "app/helpers/ExcludedAppsStore.h"
+#include "app/helpers/ListImport.h"
 #include "core/PathUtil.h"
+#include "core/Strings.h"
 
 #include <windowsx.h>
 #include <algorithm>
@@ -34,14 +38,7 @@ bool ClassicTsfAppsDialog::Show(HINSTANCE hInstance, HWND parent, bool forceLigh
     ClassicTsfAppsDialog dlg;
     if (!dlg.Init(hInstance, parent, forceLightTheme)) return false;
 
-    // Modal message loop
-    MSG msg{};
-    while (GetMessageW(&msg, nullptr, 0, 0)) {
-        if (!IsDialogMessageW(dlg.hwnd_, &msg)) {
-            TranslateMessage(&msg);
-            DispatchMessageW(&msg);
-        }
-    }
+    RunModalLoop(dlg.hwnd_, parent);
     return dlg.modified_;
 }
 
@@ -65,7 +62,7 @@ bool ClassicTsfAppsDialog::Init(HINSTANCE hInstance, HWND parent, bool forceLigh
     RegisterClassExW(&wc);
 
     DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU;
-    hwnd_ = CreateWindowExW(WS_EX_TOPMOST, kClassName, L"Danh sách app dùng TSF",
+    hwnd_ = CreateWindowExW(WS_EX_TOPMOST, kClassName, Localized(L"Danh sách app dùng TSF", L"TSF Apps"),
         style, CW_USEDEFAULT, CW_USEDEFAULT, 400, 300,
         parent, nullptr, hInstance, this);
     if (!hwnd_) return false;
@@ -120,15 +117,16 @@ void ClassicTsfAppsDialog::CreateControls() {
 
     LVCOLUMNW col{};
     col.mask = LVCF_TEXT | LVCF_WIDTH;
-    col.pszText = const_cast<wchar_t*>(L"Ứng dụng (tên .exe)");
+    col.pszText = const_cast<wchar_t*>(S(StringId::APP_LIST_COLUMN));
     col.cx = cw - Dpi(24);
     ListView_InsertColumn(listView_, 0, &col);
     y += listH + gap;
 
     // Row: combo running apps + add from list + pick window
-    int comboW = cw - Dpi(60 + 80) - gap * 2;
+    int addW = Dpi(56), pickW = Dpi(90);
+    int comboW = cw - addW - pickW - gap * 2;
     comboRunning_ = CreateWindowExW(0, L"COMBOBOX", L"",
-        WS_CHILD | WS_VISIBLE | CBS_DROPDOWN | WS_VSCROLL | WS_TABSTOP,
+        WS_CHILD | WS_VISIBLE | CBS_DROPDOWN | CBS_AUTOHSCROLL | WS_VSCROLL | WS_TABSTOP,
         x, y, comboW, Dpi(200), hwnd_, reinterpret_cast<HMENU>(IDC_COMBO_RUNNING), hInstance_, nullptr);
 
     // Populate running apps
@@ -137,26 +135,26 @@ void ClassicTsfAppsDialog::CreateControls() {
         ComboBox_AddString(comboRunning_, app.c_str());
     }
 
-    btnAdd_ = CreateWindowExW(0, L"BUTTON", L"Thêm",
+    btnAdd_ = CreateWindowExW(0, L"BUTTON", S(StringId::BUTTON_ADD),
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
-        x + comboW + gap, y, Dpi(60), btnH,
+        x + comboW + gap, y, addW, btnH,
         hwnd_, reinterpret_cast<HMENU>(IDC_BTN_ADD), hInstance_, nullptr);
 
-    btnPick_ = CreateWindowExW(0, L"BUTTON", L"Chọn cửa sổ",
+    btnPick_ = CreateWindowExW(0, L"BUTTON", S(StringId::BUTTON_PICK_WINDOW),
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
-        x + comboW + Dpi(60) + gap * 2, y, Dpi(80), btnH,
+        x + comboW + addW + gap * 2, y, pickW, btnH,
         hwnd_, reinterpret_cast<HMENU>(IDC_BTN_PICK), hInstance_, nullptr);
     y += btnH + gap * 2;
 
     // Action buttons row
     int abw = (cw - gap * 2) / 3;
-    btnDelete_ = CreateWindowExW(0, L"BUTTON", L"Xoá",
+    btnDelete_ = CreateWindowExW(0, L"BUTTON", S(StringId::BUTTON_DELETE),
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
         x, y, abw, btnH, hwnd_, reinterpret_cast<HMENU>(IDC_BTN_DELETE), hInstance_, nullptr);
-    btnImport_ = CreateWindowExW(0, L"BUTTON", L"Nhập file",
+    btnImport_ = CreateWindowExW(0, L"BUTTON", S(StringId::BUTTON_IMPORT_FILE),
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
         x + abw + gap, y, abw, btnH, hwnd_, reinterpret_cast<HMENU>(IDC_BTN_IMPORT), hInstance_, nullptr);
-    btnExport_ = CreateWindowExW(0, L"BUTTON", L"Xuất file",
+    btnExport_ = CreateWindowExW(0, L"BUTTON", S(StringId::BUTTON_EXPORT_FILE),
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
         x + (abw + gap) * 2, y, abw, btnH, hwnd_, reinterpret_cast<HMENU>(IDC_BTN_EXPORT), hInstance_, nullptr);
     y += btnH + gap * 2;
@@ -178,17 +176,16 @@ void ClassicTsfAppsDialog::PopulateList() {
 // ════════════════════════════════════════════════════════════
 
 void ClassicTsfAppsDialog::AddApp(const std::wstring& name) {
-    if (name.empty()) return;
-
     // #209: normalize a pasted/typed full path to its exe basename (the classifier
     // compares the basename) so native apps — Taskmgr.exe, Windows Search, etc. —
     // can be added by pasting their path into the editable box. No-op for a plain name.
-    std::wstring lower = ToLowerAscii(PathBasename(name));
+    std::wstring lower = ToLowerAscii(AppNameFromInput(name));
+    if (lower.empty()) return;
 
     // Block VKey itself — adding the host process to its own TSF whitelist is meaningless
     if (lower == L"vkey.exe" || lower == L"vkeylite.exe" || lower == L"vkeyclassic.exe") {
-        MessageBoxW(hwnd_, L"Không thể thêm VKey vào danh sách TSF.",
-            L"Lỗi", MB_ICONWARNING);
+        MessageBoxW(hwnd_, S(StringId::TSF_CANNOT_SELF), S(StringId::ERROR_TITLE),
+            MB_ICONWARNING);
         return;
     }
 
@@ -215,31 +212,13 @@ void ClassicTsfAppsDialog::DeleteSelected() {
 void ClassicTsfAppsDialog::ImportFromFile() {
     auto path = OpenFileDialog(hwnd_,
         L"Text Files (*.txt)\0*.txt\0All Files\0*.*\0",
-        L"Nhập danh sách ứng dụng");
+        S(StringId::APP_LIST_IMPORT_TITLE));
     if (path.empty()) return;
 
-    // Ask replace or append
-    int choice = MessageBoxW(hwnd_,
-        L"Thay thế danh sách hiện tại hay thêm vào?",
-        L"Nhập file",
-        MB_YESNOCANCEL | MB_ICONQUESTION);
-    if (choice == IDCANCEL) return;
+    const ImportMode mode = AskImportMode(hwnd_);
+    if (mode == ImportMode::Cancel) return;
 
-    std::ifstream file(path);
-    if (!file.is_open()) {
-        MessageBoxW(hwnd_, L"Không thể mở file.", L"Lỗi", MB_ICONERROR);
-        return;
-    }
-
-    if (choice == IDYES) appList_.clear(); // Replace
-
-    ParseConfigLines(file, [&](const std::string& line) {
-        std::wstring lower = ToLowerAscii(Utf8ToWide(line));
-        if (lower.empty()) return;
-        bool dup = false;
-        for (auto& e : appList_) { if (e == lower) { dup = true; break; } }
-        if (!dup) appList_.push_back(lower);
-    });
+    if (!ImportListFile(hwnd_, path, mode, appList_, ImportAppNames)) return;
 
     std::sort(appList_.begin(), appList_.end());
     PopulateList();
@@ -249,12 +228,12 @@ void ClassicTsfAppsDialog::ImportFromFile() {
 void ClassicTsfAppsDialog::ExportToFile() {
     auto path = SaveFileDialog(hwnd_,
         L"Text Files (*.txt)\0*.txt\0",
-        L"Xuất danh sách ứng dụng", L"txt");
+        S(StringId::APP_LIST_EXPORT_TITLE), L"txt");
     if (path.empty()) return;
 
     std::ofstream file(path);
     if (!file.is_open()) {
-        MessageBoxW(hwnd_, L"Không thể tạo file.", L"Lỗi", MB_ICONERROR);
+        MessageBoxW(hwnd_, S(StringId::EXPORT_FILE_WRITE_FAILED), S(StringId::ERROR_TITLE), MB_ICONERROR);
         return;
     }
 
@@ -321,9 +300,7 @@ LRESULT CALLBACK ClassicTsfAppsDialog::WndProc(HWND hwnd, UINT msg, WPARAM wPara
 
             switch (id) {
                 case IDC_BTN_ADD: {
-                    wchar_t buf[256] = {};
-                    GetWindowTextW(self->comboRunning_, buf, 256);
-                    self->AddApp(buf);
+                    self->AddApp(GetControlText(self->comboRunning_));
                     SetWindowTextW(self->comboRunning_, L"");
                     SetFocus(self->comboRunning_);
                     return 0;
@@ -375,7 +352,6 @@ LRESULT CALLBACK ClassicTsfAppsDialog::WndProc(HWND hwnd, UINT msg, WPARAM wPara
         case WM_DESTROY:
             self->theme_.Destroy();
             self->hwnd_ = nullptr;
-            PostQuitMessage(0);
             return 0;
     }
 

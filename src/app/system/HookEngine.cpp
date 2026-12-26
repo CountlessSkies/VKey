@@ -18,6 +18,7 @@
 #include "core/config/ConfigSnapshotBuilder.h"
 #include "core/AutoCapDecision.h"
 #include "core/CjkSwitchDecision.h"
+#include "core/SharedModeSyncDecision.h"
 #include "core/CommitUndoExemption.h"
 #include "core/CommitUndoArmDecision.h"
 #include "core/DigitLedWordDecision.h"
@@ -46,6 +47,7 @@
 #include <cassert>
 #include <cstdio>
 #include <exception>
+#include <limits>
 #include <tlhelp32.h>
 #include <vector>
 
@@ -253,8 +255,8 @@ bool HookEngine::Start(HINSTANCE hInstance, const TypingConfig& config,
     autoCapState_ = AutoCapState::Idle;
     lastAppliedHwnd_ = 0;
     lastAppliedEffectiveFocusHwnd_ = 0;
-    lastDispatchedHwnd_ = 0;
-    lastDispatchedTargetHwnd_ = 0;
+    appliedFocusHwnd_.store(0, std::memory_order_relaxed);
+    appliedFocusTarget_.store(0, std::memory_order_relaxed);
 #ifdef VKEY_USE_RUST_ENGINE
     if (config.spellSuggestEnabled) {
         auto loaded = RustInputEngine::LoadUserDictionary(ConfigManager::GetConfigPath());
@@ -270,21 +272,14 @@ bool HookEngine::Start(HINSTANCE hInstance, const TypingConfig& config,
         }
     }
 #endif
-    engine_ = EngineFactory::Create(config);
-#ifdef VKEY_USE_RUST_ENGINE
-    if (userDictionary_ && EngineFactory::WillUseRustEngine(config)) {
-        const bool attached = static_cast<RustInputEngine*>(engine_.get())
-                                  ->SetUserDictionary(userDictionary_);
-        HOOK_LOG(L"  UserDictionary: initial attach %s", attached ? L"ok" : L"failed");
-    }
-#endif
+    RecreateEngine(config);
     vietnameseMode_.store(initialVietnamese, std::memory_order_release);
 
     // Create shared memory for smart switch and load persisted English-mode apps.
     // Bug C fix (2026-05-26): persistence used to be gated on startupMode_==2
     // (Remember) — but smart_switch is conceptually independent of the initial
     // mode choice. With smart_switch on, the user expects per-app state to
-    // survive restarts regardless of whether startup begins in V/E/Remember.
+    // survive restarts regardless of whether startup begins in V or E.
     if (config.smartSwitch) {
         (void)focus_.Smart().Create();
         // V2 schema (with legacy [smart_switch].english_mode_apps fallback
@@ -486,8 +481,8 @@ void HookEngine::Stop() {
     focus_.ResetLayoutState();
     lastAppliedHwnd_ = 0;
     lastAppliedEffectiveFocusHwnd_ = 0;
-    lastDispatchedHwnd_ = 0;
-    lastDispatchedTargetHwnd_ = 0;
+    appliedFocusHwnd_.store(0, std::memory_order_relaxed);
+    appliedFocusTarget_.store(0, std::memory_order_relaxed);
     NEXTKEY_LOG(L"HookEngine stopped");
 }
 
@@ -766,6 +761,16 @@ void HookEngine::SyncConfigFromSharedState() {
     QuickSyncFromSharedState();
 }
 
+void HookEngine::RecreateEngine(const TypingConfig& config) {
+    engine_ = EngineFactory::Create(config);
+#ifdef VKEY_USE_RUST_ENGINE
+    if (userDictionary_ && EngineFactory::WillUseRustEngine(config)) {
+        const bool attached = engine_->SetUserDictionary(userDictionary_);
+        HOOK_LOG(L"  UserDictionary: attach %s", attached ? L"ok" : L"failed");
+    }
+#endif
+}
+
 void HookEngine::ReloadFromToml() {
     PERF_SCOPE(::NextKey::Perf::Stage::ConfigReload);
     NEXTKEY_LOG(L"HookEngine: full TOML reload");
@@ -779,6 +784,7 @@ void HookEngine::ReloadFromToml() {
         SharedState state = sharedStatePtr_->Read();
         if (state.IsValid()) {
             config.inputMethod = static_cast<InputMethod>(state.inputMethod);
+            config.codeTable = static_cast<CodeTable>(state.codeTable);
             config.SetSpellCheckLevel(static_cast<SpellCheckLevel>(state.spellCheck));
             DecodeFeatureFlags(state.GetFeatureFlags(), config);
             NEXTKEY_LOG(L"HookEngine: read SharedState (epoch=%u, featureFlags=0x%04X)",
@@ -878,6 +884,7 @@ void HookEngine::ReloadFromToml() {
     isChatGatedApp_.store(!newExcluded && !newTsfApp && rcuSnap && !curExe.empty() &&
                               rcuSnap->chatGatedAppSet.count(curExe) > 0,
                           std::memory_order_release);
+    isRealAppTsf_.store(newTsfApp, std::memory_order_release);
     const bool newEffectiveTsf = ResolveEffectiveTsf(
         newTsfApp, newExcluded, config.tsfApps, browserRoute);
     HOOK_LOG(L"  Engine (config reload): %s for '%s' (tsf_feature=%d, in_tsf_list=%d, excluded=%d)",
@@ -894,7 +901,7 @@ void HookEngine::ReloadFromToml() {
                      newEffectiveTsf ? L"true" : L"false");
         }
         tsfModeCallback_(newEffectiveTsf, tsfReadonly,
-                         newEffectiveTsf && !wasEffectiveTsf);
+                         newEffectiveTsf && !wasEffectiveTsf, true);
     }
 
     // Re-apply per-app encoding override for current app. Encoding is a
@@ -986,7 +993,7 @@ LRESULT HookEngine::LowLevelKeyboardProcImpl(int nCode, WPARAM wParam, LPARAM lP
                      pKey->vkCode, pKey->scanCode, pKey->flags, nCode, isUp ? 1 : 0);
             self->dispatcher_.DecrementSynthEvents();
             self->ConsumeEchoEvent(pKey->vkCode, pKey->scanCode, isUp);
-            if (!self->dispatcher_.IsSending() && (!self->inputQueue_.Empty() || self->inputQueue_.HasOverflowed() || self->emergencyCount_ > 0)) {
+            if (self->NeedsDrain()) {
                 self->DrainInputQueue();
             }
             return CallNextHookEx(nullptr, nCode, wParam, lParam);
@@ -998,7 +1005,7 @@ LRESULT HookEngine::LowLevelKeyboardProcImpl(int nCode, WPARAM wParam, LPARAM lP
                 HOOK_LOG(L"  PASSTHRU (echo matched without dwExtraInfo): vk=0x%02X scan=0x%04X isUp=%d",
                          pKey->vkCode, pKey->scanCode, isUp ? 1 : 0);
                 self->dispatcher_.DecrementSynthEvents();
-                if (!self->dispatcher_.IsSending() && (!self->inputQueue_.Empty() || self->inputQueue_.HasOverflowed() || self->emergencyCount_ > 0)) {
+                if (self->NeedsDrain()) {
                     self->DrainInputQueue();
                 }
                 return CallNextHookEx(nullptr, nCode, wParam, lParam);
@@ -1065,7 +1072,10 @@ LRESULT HookEngine::LowLevelKeyboardProcImpl(int nCode, WPARAM wParam, LPARAM lP
                         if (self->rawMacroBuffer_.empty()) self->ClearMacroBuffer();
                     }
                     if (self->engine_->Count() == 0) {
+                        self->commitState_.ClearHistory();
                         self->digitLedWord_ = false;
+                    } else {
+                        self->commitState_.AppendBackspaceMarker();
                     }
                 } else if (action == InjectedDeletionAction::Reset) {
                     HOOK_LOG(L"  EXTERNAL INJECTED DELETION (vk=0x%02X flags=0x%08X) -> ResetComposition",
@@ -1123,8 +1133,9 @@ LRESULT HookEngine::LowLevelKeyboardProcImpl(int nCode, WPARAM wParam, LPARAM lP
             const bool preDrainLWin     = isDown && (GetKeyState(VK_LWIN) & 0x8000) != 0;
             const bool preDrainRWin     = isDown && (GetKeyState(VK_RWIN) & 0x8000) != 0;
 
-            // Skip events while we're sending (safety backup + defer-and-replay queue).
-            if (self->dispatcher_.IsSending()) {
+            // Defer physical keys arriving while sending OR while already draining
+            // older queued keys (re-entrant hook callback during DrainInputQueue).
+            if (self->dispatcher_.IsSending() || self->isDrainingQueue_) {
                 auto inj = self->dispatcher_.GetInjector();
                 const bool hasMultiProcess = inj && inj->HasMultiProcessRenderer();
                 const bool isBareModifier = (pKey->vkCode == VK_LCONTROL || pKey->vkCode == VK_RCONTROL ||
@@ -1137,18 +1148,18 @@ LRESULT HookEngine::LowLevelKeyboardProcImpl(int nCode, WPARAM wParam, LPARAM lP
                     self->engine_->Count() == 0 &&
                     (pKey->vkCode == 'W' || pKey->vkCode == 'A' || pKey->vkCode == 'S' || pKey->vkCode == 'D' ||
                      (pKey->vkCode >= VK_LEFT && pKey->vkCode <= VK_DOWN));
-                const bool queueFull = self->inputQueue_.Size() >= PhysicalInputQueue::kNormalCapacity;
-
                 const InputQueueAction queueAction = DecideInputQueueActionDuringSend(
                     /*isSending=*/true,
                     pKey->vkCode,
                     self->sendingForVk_.load(std::memory_order_relaxed),
                     hasMultiProcess,
                     isGameMovement,
-                    isBareModifier,
-                    queueFull);
+                    isBareModifier);
 
                 if (queueAction == InputQueueAction::EatNoIntent) {
+                    if (pKey->vkCode == VK_BACK && isUp) {
+                        self->bsPhysicallyDown_ = false;
+                    }
                     HOOK_LOG(L"  EAT (sending_ leak, multi-proc): vk=0x%02X scan=0x%04X flags=0x%08X",
                              pKey->vkCode, pKey->scanCode, pKey->flags);
                     return 1;  // suppress — do not interleave into the synth stream
@@ -1159,28 +1170,25 @@ LRESULT HookEngine::LowLevelKeyboardProcImpl(int nCode, WPARAM wParam, LPARAM lP
                                                  preDrainLCtrl, preDrainRCtrl,
                                                  preDrainLAlt, preDrainRAlt,
                                                  preDrainLWin, preDrainRWin)) {
-                        HOOK_LOG(L"  QUEUED (sending_ in-flight): vk=0x%02X isDown=%d (qlen=%zu)",
+                        HOOK_LOG(L"  QUEUED (defer in-flight): vk=0x%02X isDown=%d (qlen=%zu)",
                                  pKey->vkCode, isDown ? 1 : 0, self->inputQueue_.Size());
-                        return 1;  // EAT so the physical key does NOT race into the app ahead of synthetics!
+                        return 1;  // EAT so the physical key does NOT race ahead of synthetics/older queued keys!
                     }
 
-                    // Enqueue failed (severe memory pressure). NEVER pass through to host while sending_ is true!
-                    // Calling CallNextHookEx() would let the key jump ahead of previously queued keys
-                    // and interleave into the in-flight synthetic injection stream (e.g. between Backspace
-                    // and replacement text).
+                    // Enqueue failed (severe memory pressure).
+                    // Never drop a key-up release in Release builds (stuck key is worse than ordering).
                     if (!isDown) {
-                        // Key-up (release): MUST NOT be dropped/lost, or host application will have a stuck key!
-                        // Retain the release in the zero-allocation emergency fallback table so it can be
-                        // dispatched to host immediately after the active send completes (in DrainInputQueue).
-                        self->RecordEmergencyRelease(pKey->vkCode, pKey->scanCode, pKey->flags);
-                        HOOK_LOG(L"  EMERGENCY RELEASE RECORDED: vk=0x%02X", pKey->vkCode);
-                    } else {
-                        HOOK_LOG(L"  EAT (enqueue failed during sending): vk=0x%02X isDown=1", pKey->vkCode);
+                        HOOK_LOG(L"  PASSTHRU (key-up enqueue failed): vk=0x%02X", pKey->vkCode);
+                        return CallNextHookEx(nullptr, nCode, wParam, lParam);
                     }
-                    return 1;  // Suppress so the failed key does NOT race or interleave into synth stream!
+                    HOOK_LOG(L"  EAT (enqueue failed): vk=0x%02X isDown=1", pKey->vkCode);
+                    return 1;  // Suppress failed DOWN so it does NOT race or interleave into synth stream
                 }
 
-                HOOK_LOG(L"  PASSTHRU (sending_ %ls): vk=0x%02X scan=0x%04X flags=0x%08X",
+                if (isBareModifier && (isDown || isUp)) {
+                    self->TrackModifier(pKey->vkCode, isDown);
+                }
+                HOOK_LOG(L"  PASSTHRU (defer %ls): vk=0x%02X scan=0x%04X flags=0x%08X",
                          isBareModifier ? L"modifier" : L"game",
                          pKey->vkCode, pKey->scanCode, pKey->flags);
                 return CallNextHookEx(nullptr, nCode, wParam, lParam);
@@ -1236,6 +1244,14 @@ LRESULT HookEngine::LowLevelKeyboardProcImpl(int nCode, WPARAM wParam, LPARAM lP
             // up" the dangling reference, read the audit script first.
             // std::lock_guard<std::recursive_mutex> _lock(self->stateMutex_);
 
+            // Drain any leftover queued events from prior hook calls before processing
+            // the incoming key so older events cannot end up behind it.
+            if (self->NeedsDrain()) {
+                self->DrainInputQueue();
+            }
+
+            const bool queueEmptyAtEntry = self->inputQueue_.Empty();
+            bool eaten = false;
             if (isDown) {
                 // Stamp the in-flight vk BEFORE ProcessKeyDown so the re-entrant
                 // `sending_` branch (above) can recognise this key's own leaked
@@ -1245,27 +1261,65 @@ LRESULT HookEngine::LowLevelKeyboardProcImpl(int nCode, WPARAM wParam, LPARAM lP
                 const bool ctrl  = preDrainLCtrl  || preDrainRCtrl;
                 const bool alt   = preDrainLAlt   || preDrainRAlt;
                 const bool win   = preDrainLWin   || preDrainRWin;
-                const bool eaten = self->ProcessKeyDown(pKey->vkCode, pKey->scanCode, pKey->flags,
-                                                        shift, preDrainCapsLock, ctrl,
-                                                        alt, win);
+                eaten = self->ProcessKeyDown(pKey->vkCode, pKey->scanCode, pKey->flags,
+                                             shift, preDrainCapsLock, ctrl,
+                                             alt, win);
                 // Clear sendingForVk_ immediately: transform injection is complete if eaten,
                 // or key was not consumed by IME (passthrough) so key-up must not be swallowed (Issue 3).
                 self->sendingForVk_.store(0, std::memory_order_relaxed);
                 if (eaten) {
                     HOOK_LOG(L"  → EATEN (key-down vk=0x%02X)", pKey->vkCode);
-                    if (!self->dispatcher_.IsSending() && (!self->inputQueue_.Empty() || self->inputQueue_.HasOverflowed() || self->emergencyCount_ > 0)) {
-                        self->DrainInputQueue();
-                    }
-                    return 1;  // Eat the keystroke
                 }
             } else if (isUp) {
                 self->sendingForVk_.store(0, std::memory_order_relaxed);
-                if (self->ProcessKeyUp(pKey->vkCode, pKey->flags)) {
-                    return 1;  // Eat the keystroke
+                eaten = self->ProcessKeyUp(pKey->vkCode, pKey->flags);
+            }
+
+            switch (DecidePostKeyDrain({
+                .isActionableKeyEvent = isDown || isUp,
+                .eaten = eaten,
+                .isSending = self->dispatcher_.IsSending(),
+                .isDrainingQueue = self->isDrainingQueue_,
+                .queueEmptyAtEntry = queueEmptyAtEntry,
+                .queueNonEmpty = !self->inputQueue_.Empty(),
+                .hasLostEvents = self->inputQueue_.HasLostEvents(),
+            })) {
+                case PostKeyDrainAction::DrainAfter:
+                    self->DrainInputQueue();
+                    return 1;
+                case PostKeyDrainAction::EatAndReplayFirst: {
+                    // Current physical key passed through, but later keys queued during
+                    // a send inside ProcessKey* — replay current ahead of them to preserve FIFO.
+                    const QueuedPhysicalKey replayCurrentKey{
+                        .vkCode = pKey->vkCode,
+                        .scanCode = pKey->scanCode,
+                        .flags = pKey->flags,
+                        .isDown = isDown,
+                        .lshift = preDrainLShift,
+                        .rshift = preDrainRShift,
+                        .capsLock = preDrainCapsLock,
+                        .lctrl = preDrainLCtrl,
+                        .rctrl = preDrainRCtrl,
+                        .lalt = preDrainLAlt,
+                        .ralt = preDrainRAlt,
+                        .lwin = preDrainLWin,
+                        .rwin = preDrainRWin,
+                    };
+                    self->ReplayPhysicalKeyEvent(replayCurrentKey);
+                    self->DrainInputQueue();
+                    return 1;
                 }
+                case PostKeyDrainAction::DrainOnly:
+                    self->DrainInputQueue();
+                    break;
+                case PostKeyDrainAction::Pass:
+                    if (eaten) {
+                        return 1;
+                    }
+                    break;
             }
         }
-        if (self && !self->dispatcher_.IsSending() && (!self->inputQueue_.Empty() || self->inputQueue_.HasOverflowed() || self->emergencyCount_ > 0)) {
+        if (self && self->NeedsDrain()) {
             self->DrainInputQueue();
         }
         return CallNextHookEx(nullptr, nCode, wParam, lParam);
@@ -1336,6 +1390,7 @@ LRESULT HookEngine::LowLevelMouseProcImpl(int nCode, WPARAM wParam, LPARAM lPara
                 // EVENT_SYSTEM_FOREGROUND fires) — invalidate cache so the next
                 // TryEditMessagePaste re-queries the focused HWND.
                 self->focus_.InvalidateFocusCache();
+                Output::Internal::InvalidateNativePrefixFocusCache();
                 // Same reason, different consumer: suppressAutoCapForPassword-
                 // Safety_ was computed against whatever child control was
                 // focused at the LAST EVENT_SYSTEM_FOREGROUND, so a click from
@@ -1377,27 +1432,91 @@ static bool IsIncompatibleLayout(HKL hkl);
 // Core Processing
 // ═══════════════════════════════════════════════════════════
 
-bool HookEngine::ProcessKeyDown(DWORD vkCode, DWORD /*scanCode*/, DWORD /*flags*/,
+bool HookEngine::ProcessKeyDown(DWORD vkCode, DWORD scanCode, DWORD flags,
                                  bool preDrainShift, bool preDrainCapsLock, bool preDrainCtrl,
                                  bool preDrainAlt, bool preDrainWin) {
-    // Invalidate before pipeline features or routing guards can return early.
-    if (macroUndoState_.active) {
-        const auto macroCfg = config_.load(std::memory_order_acquire);
-        if (vkCode != VK_BACK || preDrainCtrl || preDrainAlt || preDrainWin
-            || !macroCfg || !macroCfg->macroEnabled || !macroCfg->macroUndoOnBackspace
-            || GetTickCount() - macroUndoState_.timestamp > kMacroUndoTimeoutMs) {
+    // The macro-undo tail is settled here, around the whole key, because the
+    // pipeline below has dozens of exits: a path nobody listed must end the
+    // tail by default instead of leaving it silently out of step.
+    const std::size_t engineCountBefore = BeginMacroUndoKey(vkCode);
+    const bool eaten = ProcessKeyDownImpl(vkCode, scanCode, flags, preDrainShift,
+                                          preDrainCapsLock, preDrainCtrl, preDrainAlt,
+                                          preDrainWin);
+    EndMacroUndoKey(vkCode, engineCountBefore, preDrainCtrl, preDrainAlt, preDrainWin, eaten);
+    return eaten;
+}
+
+std::size_t HookEngine::BeginMacroUndoKey(DWORD vkCode) noexcept {
+    macroUndoTail_.BeginKey();
+    macroUndoKeyVk_ = vkCode;
+    macroUndoKeyDelivered_ = false;
+    macroUndoKeyRevived_ = false;
+    macroUndoKeyReachedPipeline_ = false;
+    if (macroUndoTail_.Active()) {
+        const auto cfg = config_.load(std::memory_order_acquire);
+        if (!cfg || !cfg->macroEnabled || !cfg->macroUndoOnBackspace
+            || currentCodeTable_.load(std::memory_order_acquire) != CodeTable::Unicode) {
             ClearMacroUndo();
         }
     }
-    // Replay-context boundary (Enter / Tab) — the ONE choke point enforcing
-    // "a commit-undo replay window must never survive leaving the editing
-    // context". Runs before every guard, independent of engine emptiness, of
-    // whether a commit fires, and of whether that commit pushes a stack entry,
-    // because the post-commit DecideCommitUndoArm switch is unreachable on all
-    // of those paths (quick-consonant commit, empty history, Tab with an empty
-    // engine but a populated stack) while HandleBackspace still re-arms replay
-    // from any stack that survives. Enter additionally has an older dedicated
-    // guard inside the FSM; Tab never had one.
+    return engine_ ? engine_->Count() : 0;
+}
+
+void HookEngine::EndMacroUndoKey(DWORD vkCode, std::size_t engineCountBefore,
+                                 bool ctrl, bool alt, bool win, bool eaten) noexcept {
+    using Kind = Macro::TailKeyEvent::Kind;
+    const bool tailActive = macroUndoTail_.Active();
+    Kind kind = Kind::Other;
+    if (IsBareModifierVk(vkCode) || vkCode == VK_CAPITAL || vkCode == VK_NUMLOCK
+        || vkCode == VK_SCROLL) {
+        kind = Kind::Neutral;
+    } else if (vkCode == VK_BACK) {
+        kind = Kind::Backspace;
+    } else if (vkCode >= 'A' && vkCode <= 'Z') {
+        kind = Kind::Letter;
+    } else if (vkCode == VK_SPACE) {
+        kind = Kind::Space;
+    } else if (tailActive && (vkCode == VK_OEM_COMMA || vkCode == VK_OEM_PERIOD)) {
+        // By character, not by key: Shift and non-US layouts put other glyphs
+        // on these two keys. ToUnicodeEx is only paid while a tail is live.
+        const wchar_t ch = VkToMacroChar(vkCode);
+        if (ch == L',') kind = Kind::Comma;
+        else if (ch == L'.') kind = Kind::Period;
+    }
+    macroUndoGuard_.OnKey(kind);
+    if (!tailActive && !macroUndoTail_.Active()) return;
+
+    if (!macroUndoKeyReachedPipeline_ && kind != Kind::Neutral) {
+        // TSF-owned, excluded or forced-English target: not ours to count.
+        ClearMacroUndo();
+        return;
+    }
+    const std::size_t engineCountAfter = engine_ ? engine_->Count() : 0;
+    macroUndoTail_.OnKey(Macro::TailKeyEvent{
+        .kind = kind,
+        .chord = ctrl || alt || win,
+        .autorepeat = isHeldBs_,
+        .delivered = !eaten || macroUndoKeyDelivered_,
+        .composing = Macro::IsComposedByEngine(kind, eaten, engineCountBefore, engineCountAfter),
+        .composedBefore = engineCountBefore > 0,
+        .revived = macroUndoKeyRevived_,
+    });
+    if (!macroUndoTail_.Active()) ClearMacroUndo();
+}
+
+bool HookEngine::ProcessKeyDownImpl(DWORD vkCode, DWORD /*scanCode*/, DWORD /*flags*/,
+                                     bool preDrainShift, bool preDrainCapsLock, bool preDrainCtrl,
+                                     bool preDrainAlt, bool preDrainWin) {
+    // Replay-context boundary (Enter / Tab / caret navigation / Delete /
+    // Insert) — the ONE choke point enforcing "a commit-undo replay window
+    // must never survive a key that moves the caret off the word or commits
+    // it without a trailing glyph". Runs before every guard, independent of
+    // engine emptiness, of whether a commit fires, and of whether that commit
+    // pushes a stack entry, because the post-commit DecideCommitUndoArm switch
+    // is unreachable on all of those paths (quick-consonant commit, empty
+    // history, a key pressed with an empty engine but a populated stack) while
+    // HandleBackspace still re-arms replay from any stack that survives. Enter
+    // and Ready-state navigation additionally have older guards inside the FSM.
     if (::NextKey::IsReplayContextBoundary(static_cast<uint32_t>(vkCode))) {
         commitState_.DiscardReplayContext();
     }
@@ -1418,6 +1537,7 @@ bool HookEngine::ProcessKeyDown(DWORD vkCode, DWORD /*scanCode*/, DWORD /*flags*
     // otherwise need is closed durably instead by DiscardReplayContext above.
     if (vkCode == VK_TAB) {
         focus_.InvalidateFocusCache();
+        Output::Internal::InvalidateNativePrefixFocusCache();
         suppressAutoCapForPasswordSafety_ = false;
     }
 
@@ -1428,6 +1548,7 @@ bool HookEngine::ProcessKeyDown(DWORD vkCode, DWORD /*scanCode*/, DWORD /*flags*
         case KeyOutcome::Pass: return false;
         case KeyOutcome::Fallthrough: break;
     }
+    macroUndoKeyReachedPipeline_ = true;
 
     // Non-modifier key pressed — invalidate modifier-only hotkey combo (any
     // pending double-tap chain on Ctrl/Shift/Alt/Win is now contaminated)
@@ -1436,9 +1557,19 @@ bool HookEngine::ProcessKeyDown(DWORD vkCode, DWORD /*scanCode*/, DWORD /*flags*
 
     // Track autorepeat for Backspace: fires when consecutive key-downs arrive without key-up (<80ms)
     const DWORD nowDown = GetTickCount();
-    isAutorepeatBs_ = (vkCode == VK_BACK && lastDownVk_ == VK_BACK && (nowDown - lastBackspaceTs_) < 80);
+    const bool bsStillDown = vkCode == VK_BACK && bsPhysicallyDown_ && lastDownVk_ == VK_BACK;
+    isAutorepeatBs_ = bsStillDown && (nowDown - lastBackspaceTs_) < 80;
+    // The first auto-repeat only arrives after the keyboard repeat delay (250 ms
+    // to 1 s), far outside the 80 ms window above, so it looked like a fresh tap
+    // and fired the macro undo under a key that was still repeating. The undo
+    // keys off "no key-up since the last Backspace" instead: a missed key-up
+    // then costs one undo, never a wrong deletion.
+    isHeldBs_ = bsStillDown;
     if (vkCode == VK_BACK) {
+        bsPhysicallyDown_ = true;
         lastBackspaceTs_ = nowDown;
+    } else {
+        bsPhysicallyDown_ = false;
     }
     lastDownVk_ = vkCode;
 
@@ -1466,7 +1597,7 @@ bool HookEngine::ProcessKeyDown(DWORD vkCode, DWORD /*scanCode*/, DWORD /*flags*
     const bool macroEng = macroInEnglish_.load(std::memory_order_acquire);
     if (!vnMode &&
         commitState_.IsIdle() &&
-        !macroUndoState_.active &&
+        !macroUndoTail_.Active() &&
         !(macroOn && macroEng)) {
         if (IsCaretNavigationKey(vkCode) && engine_) {
             engine_->ClearContext();
@@ -1659,8 +1790,8 @@ HookEngine::KeyOutcome HookEngine::RunTopGuards(DWORD vkCode) {
     return KeyOutcome::Fallthrough;
 }
 
-// H1a: commit-undo state machine (HandleCommitUndoFsm) extracted to
-// HookEngineCommitUndo.cpp — preserves byte-identical FSM logic.
+// Commit-undo state machine (HandleCommitUndoFsm) lives in
+// HookEngineCommitUndo.cpp. See that file's header for states and transitions.
 
 // H1c: English-mode short-circuit + Vietnamese pre-dispatch tracking
 // (extracted from ProcessKeyDown steps 3 / 3a-3d).
@@ -1979,6 +2110,9 @@ HookEngine::KeyOutcome HookEngine::DispatchKeyAction(DWORD vkCode, bool cachedSh
         // Also preserve across SPACE when the accumulated prefix matches a stored space-
         // containing key — enables multi-word macros like "oc om bok" = "Óoc Om Bok".
         std::wstring savedMacroBuffer;
+        std::wstring savedCommittedMacroText;
+        std::size_t  savedCommittedMacroBs = 0;
+        wchar_t      savedMacroSep = L' ';
         // ClearWordState() inside CommitComposition() resets the auto-cap flag, so it
         // has to ride along with the buffer — otherwise a space/punctuation macro typed
         // at sentence start expands lowercase in the hook while TSF (which gates the
@@ -1987,21 +2121,31 @@ HookEngine::KeyOutcome HookEngine::DispatchKeyAction(DWORD vkCode, bool cachedSh
         // Phase 3c: macro presence + spaceMacroKeys come from the RCU
         // snapshot. Local shared_ptr keeps both alive through the branch.
         auto cfgSnap = configSnapshot_.load(std::memory_order_acquire);
+        const wchar_t triggerMacroCh = VkToMacroChar(vkCode);
         if (macroOn && cfgSnap && !cfgSnap->macroTable.empty()
             && !tempMacroOff_ && !macroUndoSuppressed_ && !rawMacroBuffer_.empty()) {
-            wchar_t ch = VkToMacroChar(vkCode);
-            if (ch > L' ') {
+            if (triggerMacroCh > L' ') {
                 savedMacroBuffer = rawMacroBuffer_;
-            } else if (ch == L' '
+                savedMacroSep = triggerMacroCh;
+            } else if (triggerMacroCh == L' '
                        && IsSpaceMacroPrefix(rawMacroBuffer_ + L' ',
                                              cfgSnap->macroPrefixIndex)) {
                 savedMacroBuffer = rawMacroBuffer_ + L' ';
+                savedMacroSep = L' ';
+            }
+            if (!savedMacroBuffer.empty()) {
+                savedCommittedMacroText = std::move(committedMacroText_);
+                savedCommittedMacroBs = committedMacroBsCount_;
             }
         }
 
-        const bool dropLexicon = Macro::IsVerbatimCommitTrigger(VkToMacroChar(vkCode));
+        const bool dropLexicon = Macro::IsVerbatimCommitTrigger(triggerMacroCh);
+        std::wstring committedWordText;
+        std::size_t  committedWordBs = 0;
         bool restored = CommitComposition(
-            dropLexicon ? CommitMode::NoLexicon : CommitMode::Normal);
+            dropLexicon ? CommitMode::NoLexicon : CommitMode::Normal,
+            !savedMacroBuffer.empty() ? &committedWordText : nullptr,
+            !savedMacroBuffer.empty() ? &committedWordBs : nullptr);
 
         if (engine_) {
             const wchar_t boundaryChar =
@@ -2016,6 +2160,10 @@ HookEngine::KeyOutcome HookEngine::DispatchKeyAction(DWORD vkCode, bool cachedSh
 
         if (!savedMacroBuffer.empty()) {
             rawMacroBuffer_ = std::move(savedMacroBuffer);
+            committedMacroText_ = std::move(savedCommittedMacroText);
+            committedMacroText_ += committedWordText;
+            committedMacroText_ += savedMacroSep;
+            committedMacroBsCount_ = savedCommittedMacroBs + committedWordBs + 1;
             macroCrossCommit_ = true;
             wasFirstCharAutoCapped_ = savedAutoCapped;
         }
@@ -2024,11 +2172,9 @@ HookEngine::KeyOutcome HookEngine::DispatchKeyAction(DWORD vkCode, bool cachedSh
         // testable; HookEngine.cpp is Win32-only). Only act when a new entry was
         // actually pushed (implies: not auto-restored / quick-consonant / empty).
         //   Arm   — Space / VNI digits / punctuation: word stays at caret.
-        //   Skip  — navigation keys: caret moved, keep stack but don't arm.
-        //   Clear — Enter: SENDS (chat) or NEW-LINE (editor) → word leaves the
-        //           caret; dropping the window+stack prevents a later Backspace
-        //           from replaying a now-inaccessible word (issue #210 chat
-        //           desync: "2 words stuck" → tones blocked until full delete).
+        //   Clear — any non-printing trigger. Normally unreachable: the
+        //           ProcessKeyDown choke point already dropped the history, so
+        //           nothing was pushed.
         if (commitState_.PushedToStack()) {
             switch (DecideCommitUndoArm(static_cast<uint32_t>(vkCode))) {
                 case CommitUndoArm::Arm: {
@@ -2046,7 +2192,30 @@ HookEngine::KeyOutcome HookEngine::DispatchKeyAction(DWORD vkCode, bool cachedSh
                     break;
                 }
                 case CommitUndoArm::Clear: CancelCommitUndo();   break;
-                case CommitUndoArm::Skip:                        break;
+            }
+        }
+        // Sprint 1 Fix C/2026-05-05: in async-render hosts (Win11 New Notepad
+        // RichEditD2DPT) every alpha key is routed through EM_REPLACESEL (sent
+        // message). If AutoRestore ran above on the sync channel (SynthEventsPending() == 0),
+        // InjectKey(vkCode) would post WM_KEYDOWN via SendInput — which loses
+        // the race against the next key's synchronous EM_REPLACESEL ("google x" ->
+        // "googlex "). Route printable triggers through EM_REPLACESEL FIRST when
+        // no async synthetics are pending.
+        if (dispatcher_.IsSyncReplaceChannel() && dispatcher_.SynthEventsPending() == 0) {
+            const wchar_t triggerChar = VkToMacroChar(vkCode);
+            if (triggerChar >= L' ') {
+                auto inj = dispatcher_.GetInjector();
+                bool injOk;
+                { PERF_SCOPE(::NextKey::Perf::Stage::Injector);
+                  injOk = inj->Replace(/*bs=*/0, std::wstring_view(&triggerChar, 1)); }
+                if (injOk) {
+                    macroUndoKeyDelivered_ = true;
+                    HOOK_LOG(L"  commit trigger via injector: '%c' (restored=%d)",
+                             triggerChar, restored ? 1 : 0);
+                    return KeyOutcome::Eat;  // Eat original — we inserted it ourselves
+                }
+                // Synth failed → fall through to InjectKey / passthrough
+                HOOK_LOG(L"  commit trigger injector failed, passthrough vk=0x%02X", vkCode);
             }
         }
         if (restored || dispatcher_.SynthEventsPending() > 0) {
@@ -2060,35 +2229,6 @@ HookEngine::KeyOutcome HookEngine::DispatchKeyAction(DWORD vkCode, bool cachedSh
             InjectKey(vkCode);
             return KeyOutcome::Eat;  // Eat original trigger
         }
-        // Sprint 1 Fix C/2026-05-05: in async-render hosts (Win11 New Notepad
-        // RichEditD2DPT) every alpha key is now routed through EM_REPLACESEL
-        // (sent message). A passthrough trigger char arrives via posted
-        // WM_KEYDOWN, and sent messages pre-empt posted ones — so the next
-        // eaten alpha's EM_REPLACESEL can be processed before the previous
-        // word's space/punctuation makes it to WM_CHAR. The chaos 2.x cases
-        // (`việtnam`, `xinchàobạn`, `helloviệt`) are exactly that race
-        // re-rendered with the trigger char dropped. Route the printable
-        // trigger char through the same EM_REPLACESEL channel so order is
-        // strict. Skips non-printable triggers (Enter/Tab/Escape/arrows) —
-        // those keep the original passthrough so the host's native handling
-        // (newline, focus, cancel, cursor move) still fires.
-        // Only the synchronous-channel injector (RichEdit) needs the trigger char
-        // routed through the same EM_REPLACESEL channel for strict ordering.
-        if (dispatcher_.IsSyncReplaceChannel()) {
-            const wchar_t triggerChar = VkToMacroChar(vkCode);
-            if (triggerChar >= L' ') {
-                auto inj = dispatcher_.GetInjector();
-                bool injOk;
-                { PERF_SCOPE(::NextKey::Perf::Stage::Injector);
-                  injOk = inj->Replace(/*bs=*/0, std::wstring_view(&triggerChar, 1)); }
-                if (injOk) {
-                    HOOK_LOG(L"  commit trigger via injector: '%c'", triggerChar);
-                    return KeyOutcome::Eat;  // Eat original — we inserted it ourselves
-                }
-                // Synth failed → fall through to original passthrough
-                HOOK_LOG(L"  commit trigger injector failed, passthrough vk=0x%02X", vkCode);
-            }
-        }
         return KeyOutcome::Pass;  // No pending synthetics, safe to pass through
     }
 
@@ -2096,6 +2236,10 @@ HookEngine::KeyOutcome HookEngine::DispatchKeyAction(DWORD vkCode, bool cachedSh
     if (engine_->Count() > 0) {
         HOOK_LOG(L"  other key vk=0x%02X with pending composition → commit", vkCode);
         bool restored = CommitComposition();
+        // No glyph follows a word committed this way (F-keys, CapsLock, ...),
+        // so it has no gap for Ready → Primed to consume — same reason as
+        // IsReplayContextBoundary.
+        CancelCommitUndo();
         if (restored || dispatcher_.SynthEventsPending() > 0) {
             InjectKey(vkCode);
             return KeyOutcome::Eat;
@@ -2112,13 +2256,19 @@ HookEngine::KeyOutcome HookEngine::DispatchKeyAction(DWORD vkCode, bool cachedSh
     // Without this, the physical BS arrives at the app BEFORE those synthetics and deletes
     // the wrong character, permanently desynchronising previousComposition_.
     if (vkCode == VK_BACK && dispatcher_.SynthEventsPending() > 0) {
-        if (isAutorepeatBs_) {
-            HOOK_LOG(L"  autorepeat BS with synth pending — passthrough");
-            return KeyOutcome::Pass;
+        const DWORD lastRealTs = dispatcher_.LastRealSynthTime();
+        const DWORD elapsedSinceReal = lastRealTs != 0 ? (GetTickCount() - lastRealTs) : 0;
+        if (ShouldReinjectPendingBackspace(dispatcher_.SynthEventsPending(),
+                                           isAutorepeatBs_,
+                                           lastRealTs != 0,
+                                           elapsedSinceReal)) {
+            HOOK_LOG(L"  re-inject BS (engine empty, synthPending=%d, repeat=%d)",
+                     dispatcher_.SynthEventsPending(), isAutorepeatBs_ ? 1 : 0);
+            InjectKey(VK_BACK);
+            return KeyOutcome::Eat;
         }
-        HOOK_LOG(L"  re-inject BS (engine empty, synthPending=%d)", dispatcher_.SynthEventsPending());
-        InjectKey(VK_BACK);
-        return KeyOutcome::Eat;
+        HOOK_LOG(L"  autorepeat BS past order guard (%ums) — passthrough", elapsedSinceReal);
+        return KeyOutcome::Pass;
     }
 
     if (engine_) {
@@ -2142,6 +2292,9 @@ static bool IsIncompatibleLayout(HKL hkl) {
 }
 
 bool HookEngine::ProcessKeyUp(DWORD vkCode, DWORD /*flags*/) {
+    if (vkCode == VK_BACK) {
+        bsPhysicallyDown_ = false;
+    }
     // TSF app — let TSF DLL handle all input
     if (IsEffectiveTsf()) return false;
 
@@ -2532,7 +2685,9 @@ void HookEngine::HandleBackspace() {
     }
 }
 
-bool HookEngine::CommitComposition(CommitMode mode) {
+bool HookEngine::CommitComposition(CommitMode mode,
+                                   std::wstring* outCommittedText,
+                                   std::size_t* outCommittedBs) {
     VKEY_ASSERT_HOOK_THREAD();
     HOOK_LOG(L"  CommitComposition (count=%zu, prev='%s', mode=%d)",
              engine_->Count(), previousComposition_.c_str(), static_cast<int>(mode));
@@ -2546,6 +2701,7 @@ bool HookEngine::CommitComposition(CommitMode mode) {
     // escRawHistory_ (see TelexEngineTest.EscRestoreRaw_PeekRawClearedByCommit).
     // Snapshot lives in CommitEntry.rawInput for post-BS ESC restore.
     std::wstring rawSnapshot = engine_->PeekRaw();
+    const wchar_t precedingBoundary = engine_->PrecedingBoundary();
     // Uncorrected commit == the engine's rendered text; Commit() clears it.
     std::wstring rendered = (mode != CommitMode::Normal) ? engine_->Peek() : std::wstring{};
 
@@ -2571,6 +2727,13 @@ bool HookEngine::CommitComposition(CommitMode mode) {
         restored = true;
     }
 
+    // The word stays on screen but leaves previousComposition_; from here on
+    // only the macro-undo tail knows it sits between the expansion and the caret.
+    if (macroUndoTail_.Active() && !previousComposition_.empty()) {
+        macroUndoTail_.Append(Macro::UndoTail::Unit::Word,
+                              restored ? committed.size() : previousComposition_.size());
+    }
+
     // Push to commit stack for multi-word backward replay.
     // Skip if: verbatim lock, quick consonant active, or empty history.
     // AutoRestore commits ARE pushed (with text=committed to match screen) so BS
@@ -2594,12 +2757,31 @@ bool HookEngine::CommitComposition(CommitMode mode) {
         entry.rawInput = std::move(rawSnapshot);
         entry.widths = previousEncodedWidths_;
         entry.extraLeadingTriggers = commitState_.LeadingTriggersForCurrentWord();
+        entry.precedingBoundary = precedingBoundary;
+        entry.joinedToPrevious = commitState_.CurrentWordJoined();
         commitState_.SetLeadingTriggersForCurrentWord(0);
+        commitState_.SetCurrentWordJoined(false);
         commitState_.PushEntry(std::move(entry));
         // PushEntry evicts oldest entry when at capacity — no manual cap needed.
         commitState_.SetPushedToStack(true);
         HOOK_LOG(L"  CommitComposition: pushed to stack (size=%zu, leadingTriggers=%u, restored=%d)",
                  commitState_.StackSize(), commitState_.StackTop().extraLeadingTriggers, restored ? 1 : 0);
+    } else if (!previousComposition_.empty()) {
+        // An untracked word now sits between the stacked words and the caret.
+        CancelCommitUndo();
+    }
+
+    if (outCommittedText) {
+        *outCommittedText = previousComposition_;
+    }
+    if (outCommittedBs) {
+        if (currentCodeTable_.load(std::memory_order_acquire) != CodeTable::Unicode) {
+            std::size_t sum = 0;
+            for (auto w : previousEncodedWidths_) sum += w;
+            *outCommittedBs = sum;
+        } else {
+            *outCommittedBs = previousComposition_.size();
+        }
     }
 
     ClearWordState();
@@ -2616,13 +2798,16 @@ void HookEngine::ResetComposition() {
     // heap forensics from recovering typed content (including passwords).
     SecureZeroMemory(commitState_.History().data(), commitState_.History().size() * sizeof(wchar_t));
     SecureZeroMemory(rawMacroBuffer_.data(), rawMacroBuffer_.size() * sizeof(wchar_t));
+    SecureZeroMemory(committedMacroText_.data(), committedMacroText_.size() * sizeof(wchar_t));
     ClearWordState();
     CancelCommitUndo();
     ClearMacroUndo();
+    macroUndoGuard_.Clear();
     // Mouse click, Ctrl/Alt shortcut (step 5), exception handler — all funnel here.
     // Each is a "sentence-context broke" event, so drop any pending sentence arm.
     autoCapState_ = AutoCapState::Idle;
-    inputQueue_.ClearOverflow();
+    bsPhysicallyDown_ = false;
+    inputQueue_.ClearLostEvents();
     dispatcher_.ResetSynthEvents();  // Pending synthetics from old context are irrelevant after reset
     dispatcher_.ResetLastRealSynthTime();
 }
@@ -2642,16 +2827,17 @@ void HookEngine::ClearWordState() {
 
 void HookEngine::ClearMacroBuffer() noexcept {
     rawMacroBuffer_.clear();
+    committedMacroText_.clear();
+    committedMacroBsCount_ = 0;
     wasFirstCharAutoCapped_ = false;
     macroCrossCommit_ = false;
     macroUndoSuppressed_ = false;
 }
 
 void HookEngine::ClearMacroUndo() noexcept {
-    macroUndoState_.active = false;
+    macroUndoTail_.Clear();
     macroUndoState_.shortcut.clear();
     macroUndoState_.expansionLength = 0;
-    macroUndoState_.hasTrailingTrigger = false;
 }
 
 // Commit-undo state mutators (CancelCommitUndo, SetCommitUndoReady,
@@ -2703,11 +2889,14 @@ void HookEngine::NotifyModeChange() noexcept {
         const bool excluded = isExcludedApp_.load(std::memory_order_acquire);
         const bool forcedV  = isForcedVnApp_.load(std::memory_order_acquire);
         const BrowserRoute browserRoute = browserRoute_.load(std::memory_order_acquire);
-        const bool isTsf    = IsEffectiveTsf();
+        // Not IsEffectiveTsf(): that describes whichever window has focus,
+        // helper windows included, and the icon describes the app.
+        const bool isTsf    = ResolveEffectiveTsf(
+            isRealAppTsf_.load(std::memory_order_acquire), excluded,
+            tsfFeatureEnabled_.load(std::memory_order_acquire), browserRoute);
         // sharedMode is the LOGICAL V/E persisted into SharedState. Excluded
         // apps show English (IME transparent); forced-V apps lock to V.
-        const bool sharedMode = forcedV ||
-                            (!excluded && vietnameseMode_.load(std::memory_order_acquire));
+        const bool sharedMode = EffectiveMode();
         // TSF display override: when the foreground app is a TSF app but the
         // VKey TIP is not the active input processor (user switched to US
         // keyboard via Win+Space, or ActivateProfile failed), force the ICON to
@@ -2733,7 +2922,26 @@ void HookEngine::NotifyModeChange() noexcept {
             }
         }
         modeChangeCallback_(sharedMode, displayMode);
+        // After the callback, which writes SharedState: see ShouldAdoptSharedMode.
+        publishedMode_.store(sharedMode ? 1 : 0, std::memory_order_release);
     }
+}
+
+bool HookEngine::EffectiveMode() const noexcept {
+    return isForcedVnApp_.load(std::memory_order_acquire) ||
+           (!isExcludedApp_.load(std::memory_order_acquire) &&
+            vietnameseMode_.load(std::memory_order_acquire));
+}
+
+bool HookEngine::AdoptSharedMode(uint32_t sharedFlags) noexcept {
+    const bool shared = (sharedFlags & SharedFlags::VIETNAMESE_MODE) != 0;
+    if (!ShouldAdoptSharedMode(shared, publishedMode_.load(std::memory_order_acquire),
+                               EffectiveMode())) {
+        return false;
+    }
+    vietnameseMode_.store(shared, std::memory_order_release);
+    NotifyModeChange();
+    return true;
 }
 
 
@@ -2967,13 +3175,10 @@ void HookEngine::OnTickPoll() noexcept {
                 const uint32_t prevFlags = lastFlags_.exchange(curFlags, std::memory_order_acq_rel);
 
                 // Sync vietnameseMode_ from SharedState — DLL may have toggled it
-                const bool sharedVn = (curFlags & SharedFlags::VIETNAMESE_MODE) != 0;
-                const bool localVn  = vietnameseMode_.load(std::memory_order_acquire);
-                if (sharedVn != localVn) {
-                    vietnameseMode_.store(sharedVn, std::memory_order_release);
+                if (AdoptSharedMode(curFlags)) {
                     NEXTKEY_LOG(L"OnTickPoll: synced vietnamese mode from SharedState (%s)",
-                                sharedVn ? L"Vietnamese" : L"English");
-                    NotifyModeChange();
+                                (curFlags & SharedFlags::VIETNAMESE_MODE) ? L"Vietnamese"
+                                                                          : L"English");
                 }
 
                 // TSF_TIP_ACTIVE transition → tray icon update (even if mode unchanged)
@@ -3211,13 +3416,7 @@ void HookEngine::MarkActivity() noexcept {
         // key already sees the right mode.
         if (sharedStatePtr_) {
             const SharedState st = sharedStatePtr_->Read();
-            if (st.IsValid()) {
-                const bool sharedVn = (st.flags & SharedFlags::VIETNAMESE_MODE) != 0;
-                if (sharedVn != vietnameseMode_.load(std::memory_order_acquire)) {
-                    vietnameseMode_.store(sharedVn, std::memory_order_release);
-                    NotifyModeChange();
-                }
-            }
+            if (st.IsValid()) (void)AdoptSharedMode(st.flags);
         }
         if (workerSignalFn_) workerSignalFn_();
     }
@@ -3296,14 +3495,12 @@ void HookEngine::OnFocusChangedSyncOnWorker(
         reinterpret_cast<std::uintptr_t>(request.triggerHwnd);
     if (IsSpuriousBackgroundFocusEvent(
             triggerHwndOpaque, classified.hwndOpaque, currentTarget,
-            lastDispatchedHwnd_, lastDispatchedTargetHwnd_)) {
+            appliedFocusHwnd_.load(std::memory_order_relaxed),
+            appliedFocusTarget_.load(std::memory_order_relaxed))) {
         HOOK_LOG(L"  Worker: drop spurious focus event from %p (target %p unchanged)",
                  request.triggerHwnd, reinterpret_cast<HWND>(currentTarget));
         return;
     }
-
-    lastDispatchedHwnd_ = classified.hwndOpaque;
-    lastDispatchedTargetHwnd_ = currentTarget;
 
     OutputDispatcher::PrepareFocusOutput(classified);
 
@@ -3410,39 +3607,40 @@ NextKey::Pipeline::MacroOutcome HookEngine::HandleMacro(
     auto hotkeysSnap = hotkeys_.load(std::memory_order_acquire);
     const uint32_t currentMods = ComputeModMask(ctrl, shift, alt, win);
 
-    // Check for macro undo on Backspace (issue #264)
-    if (macroUndoState_.active) {
-        DWORD now = GetTickCount();
-        if (vk == VK_BACK && !ctrl && !alt && !win && (now - macroUndoState_.timestamp <= kMacroUndoTimeoutMs)) {
-            size_t pendingBs = macroUndoState_.expansionLength +
-                                (macroUndoState_.hasTrailingTrigger ? 1 : 0);
-            std::wstring shortcut = std::move(macroUndoState_.shortcut);
-            ClearMacroUndo();
+    // Macro undo on Backspace (issues #264, #287): a single Backspace with the
+    // caret right after the expanded text restores the shortcut. The trigger
+    // character counts as typed after it, so its own Backspace comes first.
+    if (vk == VK_BACK && !ctrl && !alt && !win && !isHeldBs_
+        && macroUndoTail_.AtAnchor()
+        && engine_ && engine_->Count() == 0 && previousComposition_.empty()) {
+        size_t pendingBs = macroUndoState_.expansionLength;
+        std::wstring shortcut = std::move(macroUndoState_.shortcut);
+        ClearMacroUndo();
+        macroUndoGuard_.NoteUndone(shortcut);
 
-            while (pendingBs > 0) {
-                const auto count = (std::min)(pendingBs, size_t{60});
-                if (!dispatcher_.ReplaceRaw(count, std::wstring_view{})) {
-                    ResetComposition();
-                    return NextKey::Pipeline::MacroOutcome::Eat;
-                }
-                pendingBs -= count;
+        while (pendingBs > 0) {
+            const auto count = (std::min)(pendingBs, size_t{60});
+            if (!dispatcher_.ReplaceRaw(count, std::wstring_view{})) {
+                ResetComposition();
+                return NextKey::Pipeline::MacroOutcome::Eat;
             }
-            for (size_t offset = 0; offset < shortcut.size(); offset += 60) {
-                if (!dispatcher_.ReplaceRaw(0, std::wstring_view(shortcut).substr(offset, 60))) {
-                    ResetComposition();
-                    return NextKey::Pipeline::MacroOutcome::Eat;
-                }
-            }
-
-            rawMacroBuffer_ = shortcut;
-            macroCrossCommit_ = true;
-            macroUndoSuppressed_ = true;
-            tempMacroOff_ = false;
-            HOOK_LOG(L"  macro-undo: reverted expansion to shortcut '%ls'", shortcut.c_str());
-            return NextKey::Pipeline::MacroOutcome::Eat;
-        } else if (vk != VK_BACK) {
-            ClearMacroUndo();
+            pendingBs -= count;
         }
+        for (size_t offset = 0; offset < shortcut.size(); offset += 60) {
+            if (!dispatcher_.ReplaceRaw(0, std::wstring_view(shortcut).substr(offset, 60))) {
+                ResetComposition();
+                return NextKey::Pipeline::MacroOutcome::Eat;
+            }
+        }
+
+        rawMacroBuffer_ = shortcut;
+        committedMacroText_ = shortcut;
+        committedMacroBsCount_ = shortcut.size();
+        macroCrossCommit_ = true;
+        macroUndoSuppressed_ = true;
+        tempMacroOff_ = false;
+        HOOK_LOG(L"  macro-undo: reverted expansion to shortcut '%ls'", shortcut.c_str());
+        return NextKey::Pipeline::MacroOutcome::Eat;
     }
 
     // EN mode: only engages when macroOn && macroEng. Always returns Pass
@@ -3457,8 +3655,13 @@ NextKey::Pipeline::MacroOutcome HookEngine::HandleMacro(
         if (vk >= 0x41 && vk <= 0x5A) {
             macroUndoSuppressed_ = false;
             const bool upper = shift != capsLock;  // XOR
-            rawMacroBuffer_ += upper ? static_cast<wchar_t>(vk)
-                                      : towlower(static_cast<wchar_t>(vk));
+            const wchar_t ch = upper ? static_cast<wchar_t>(vk)
+                                     : towlower(static_cast<wchar_t>(vk));
+            rawMacroBuffer_ += ch;
+            if (macroCrossCommit_) {
+                committedMacroText_ += ch;
+                ++committedMacroBsCount_;
+            }
             if (rawMacroBuffer_.size() > kMaxRawMacroBuffer) ClearMacroBuffer();
         } else if (hotkeysSnap
                    && hotkeysSnap->Matches(NextKey::Intent::SkipMacro, vk, currentMods,
@@ -3479,21 +3682,36 @@ NextKey::Pipeline::MacroOutcome HookEngine::HandleMacro(
                         return NextKey::Pipeline::MacroOutcome::Eat;
                     }
                     if (result == MacroResult::ExpandedPassTrigger) {
-                        if (dispatcher_.SynthEventsPending() > 0) {
+                        if (dispatcher_.SynthEventsPending() > 0 || !inputQueue_.Empty()) {
                             InjectKey(vk);
                             return NextKey::Pipeline::MacroOutcome::Eat;
                         }
                         return NextKey::Pipeline::MacroOutcome::Pass;
                     }
+                    if (macroCrossCommit_ && triggerChar > L' ') {
+                        committedMacroText_ += triggerChar;
+                        ++committedMacroBsCount_;
+                    }
                 } else if (!IsMacroTrigger(vk)) {
                     // Disabled trigger still marks word boundary — clear buffer.
                     ClearMacroBuffer();
                     tempMacroOff_ = false;
+                } else if (macroCrossCommit_ && triggerChar > L' ') {
+                    committedMacroText_ += triggerChar;
+                    ++committedMacroBsCount_;
                 }
             }
         } else if (vk == VK_BACK && !rawMacroBuffer_.empty()) {
             macroUndoSuppressed_ = false;
             rawMacroBuffer_.pop_back();
+            if (macroCrossCommit_) {
+                if (!committedMacroText_.empty() && committedMacroBsCount_ > 0) {
+                    committedMacroText_.pop_back();
+                    --committedMacroBsCount_;
+                } else {
+                    ClearMacroBuffer();
+                }
+            }
             if (rawMacroBuffer_.empty()) ClearMacroBuffer();
         } else if (!(vk >= 0x41 && vk <= 0x5A) && !IsCommitTrigger(vk)) {
             ClearMacroBuffer();
@@ -3537,7 +3755,7 @@ NextKey::Pipeline::MacroOutcome HookEngine::HandleMacro(
             return NextKey::Pipeline::MacroOutcome::Eat;
         }
         if (result == MacroResult::ExpandedPassTrigger) {
-            if (dispatcher_.SynthEventsPending() > 0) {
+            if (dispatcher_.SynthEventsPending() > 0 || !inputQueue_.Empty()) {
                 InjectKey(vk);
                 return NextKey::Pipeline::MacroOutcome::Eat;
             }
@@ -3550,6 +3768,15 @@ NextKey::Pipeline::MacroOutcome HookEngine::HandleMacro(
         if (vk == VK_BACK && !rawMacroBuffer_.empty()) {
             macroUndoSuppressed_ = false;
             rawMacroBuffer_.pop_back();
+            if (macroCrossCommit_ && (!engine_ || engine_->Count() == 0)) {
+                if (currentCodeTable_.load(std::memory_order_acquire) == CodeTable::Unicode
+                    && !committedMacroText_.empty() && committedMacroBsCount_ > 0) {
+                    committedMacroText_.pop_back();
+                    --committedMacroBsCount_;
+                } else {
+                    ClearMacroBuffer();
+                }
+            }
             if (rawMacroBuffer_.empty()) ClearMacroBuffer();
         } else if (IsCommitTrigger(vk)) {
             // If the trigger was disabled, or if it was enabled but did not result in expansion,
@@ -3560,6 +3787,7 @@ NextKey::Pipeline::MacroOutcome HookEngine::HandleMacro(
             // (Regressed by 71b673d: this cleanup runs in HandleMacro, earlier in the pipeline
             // than step 8, so an unconditional clear here left step 8 nothing to preserve.)
             bool preserve = false;
+            wchar_t preservedPunct = L'\0';
             if (!macroUndoSuppressed_) {
                 if (vk == VK_SPACE && cfgSnap) {
                     // Reuse the member buffer's capacity instead of materializing a
@@ -3570,12 +3798,18 @@ NextKey::Pipeline::MacroOutcome HookEngine::HandleMacro(
                     preserve = IsSpaceMacroPrefix(rawMacroBuffer_, cfgSnap->macroPrefixIndex);
                     rawMacroBuffer_.pop_back();
                 } else if (IsMacroTrigger(vk)) {
-                    preserve = VkToMacroChar(vk) > L' ';
+                    const wchar_t ch = VkToMacroChar(vk);
+                    preserve = ch > L' ';
+                    if (preserve) preservedPunct = ch;
                 }
             }
             if (!preserve) {
                 ClearMacroBuffer();
                 tempMacroOff_ = false;
+            } else if (macroCrossCommit_ && preservedPunct > L' '
+                       && (!engine_ || engine_->Count() == 0)) {
+                committedMacroText_ += preservedPunct;
+                ++committedMacroBsCount_;
             }
         } else if (!(vk >= 0x41 && vk <= 0x5A)) {
             // Non-alphabetic and non-commit keys (like F1-F12, modifiers alone, etc.) clear the buffer.
@@ -3736,7 +3970,11 @@ HookEngine::KeyOutcome HookEngine::TryEscRestoreRaw() {
 
     // Path 1: live composition (existing behavior).
     if (engine_->Count() > 0) {
-        const size_t composedCount = engine_->Count();
+        size_t composedCount = engine_->Count();
+        if (currentCodeTable_.load(std::memory_order_acquire) != CodeTable::Unicode) {
+            composedCount = 0;
+            for (const auto w : previousEncodedWidths_) composedCount += w;
+        }
         const std::wstring raw = engine_->PeekRaw();
         if (raw.empty()) return KeyOutcome::Fallthrough;
         HOOK_LOG(L"  EscRestoreRaw[live]: bs=%zu raw='%ls'", composedCount, raw.c_str());
@@ -3748,9 +3986,11 @@ HookEngine::KeyOutcome HookEngine::TryEscRestoreRaw() {
             // Don't reset on failure — next user action recovers via normal flow.
             return KeyOutcome::Fallthrough;
         }
-        engine_->Reset();
-        ClearMacroBuffer();
-        tempMacroOff_ = false;
+        // The raw text stays on screen as an untracked word: drop everything
+        // about it, or the next letter diffs against text that is gone and the
+        // next Space commits it again.
+        ClearWordState();
+        CancelCommitUndo();
         return KeyOutcome::Eat;
     }
 
@@ -3839,11 +4079,35 @@ void HookEngine::TrackModifier(DWORD vkCode, bool isDown) {
 // Commit Trigger Check
 // ═══════════════════════════════════════════════════════════
 
+// A macro line can be longer than one SendInput batch, which the channel
+// refuses whole: lines of roughly 127 to 200 characters never expanded (longer
+// ones go through clipboard paste). The first call keeps the Backspaces with
+// the text so suggestion dismissal still sees a replacement, not a bare delete.
+bool HookEngine::ReplaceRawInBatches(std::size_t bsCount, std::wstring_view text) noexcept {
+    const auto injector = dispatcher_.GetInjector();
+    const std::size_t maxKeystrokes = injector
+        ? injector->MaxKeystrokesPerReplace() : (std::numeric_limits<std::size_t>::max)();
+    // An oversized Backspace count is never split: the channel must keep
+    // refusing it whole.
+    if (bsCount > maxKeystrokes || text.size() <= maxKeystrokes - bsCount) {
+        return dispatcher_.ReplaceRaw(bsCount, text);
+    }
+    while (!text.empty()) {
+        const std::size_t length = Macro::ReplaceBatchLength(bsCount, text, maxKeystrokes);
+        if (length == 0 && bsCount == 0) return false;  // lone high surrogate: malformed text
+        if (!dispatcher_.ReplaceRaw(bsCount, text.substr(0, length))) return false;
+        text.remove_prefix(length);
+        bsCount = 0;
+    }
+    return true;
+}
+
 void HookEngine::InjectKey(DWORD vkCode) {
     // Wave 3 PR 3.3 — delegated to dispatcher. Re-entrant gate (sending_)
     // + watchdog timestamp (lastSynthSendTime_ only — lastRealSynthTime_
     // stays unchanged because InjectKey is re-injection, NOT typing).
     dispatcher_.InjectKey(static_cast<std::uint16_t>(vkCode));
+    if (vkCode == macroUndoKeyVk_) macroUndoKeyDelivered_ = true;
 }
 
 bool HookEngine::IsCommitTrigger(DWORD vkCode) {
@@ -3890,6 +4154,8 @@ HookEngine::MacroResult HookEngine::TryExpandMacro(wchar_t triggerChar) {
         .wasFirstCharAutoCapped = wasFirstCharAutoCapped_,
         .triggerChar           = triggerChar,
         .clipboardThreshold    = kMacroClipboardThreshold,
+        .committedMacroText    = committedMacroText_,
+        .committedMacroBsCount = committedMacroBsCount_,
     };
     auto plan = Macro::Plan(inputs, mapper);
     if (!plan.matched) return MacroResult::NoMatch;
@@ -3918,7 +4184,7 @@ HookEngine::MacroResult HookEngine::TryExpandMacro(wchar_t triggerChar) {
                 dispatcher_.InjectKey(VK_RETURN);
                 expansionLength += 1;
             } else if (!s.text.empty()) {
-                expansionDelivered = dispatcher_.ReplaceRaw(pendingBs, std::wstring_view(s.text)) && expansionDelivered;
+                expansionDelivered = ReplaceRawInBatches(pendingBs, s.text) && expansionDelivered;
                 pendingBs = 0;
                 expansionLength += s.text.size();
             }
@@ -3932,15 +4198,16 @@ HookEngine::MacroResult HookEngine::TryExpandMacro(wchar_t triggerChar) {
     CancelCommitUndo();
 
     auto cfg = config_.load(std::memory_order_acquire);
+    // Evaluated for every expansion: the guard is one-shot.
+    const bool rearmBlocked = macroUndoGuard_.ConsumeBlocks(plan.shortcut);
     if (cfg && cfg->macroUndoOnBackspace && expansionDelivered && !plan.shortcut.empty()
+        && !rearmBlocked
         && triggerChar >= L' ' && !plan.useClipboard
         && currentCodeTable_.load(std::memory_order_acquire) == CodeTable::Unicode
         && Macro::CanUndoWithBackspaces(plan.expansion)) {
         macroUndoState_.shortcut = std::move(plan.shortcut);
         macroUndoState_.expansionLength = expansionLength;
-        macroUndoState_.hasTrailingTrigger = !plan.isPartOfMacro;
-        macroUndoState_.timestamp = GetTickCount();
-        macroUndoState_.active = true;
+        macroUndoTail_.Arm(/*hasTrailingTrigger=*/!plan.isPartOfMacro);
     } else {
         ClearMacroUndo();
     }
@@ -4273,15 +4540,7 @@ void HookEngine::ApplyConfigOnHookThread() {
     currentMethod_.store(targetMethod, std::memory_order_release);
     TypingConfig engineConfig = *cfg;
     engineConfig.inputMethod = targetMethod;
-    engine_ = EngineFactory::Create(engineConfig);
-#ifdef VKEY_USE_RUST_ENGINE
-    if (userDictionary_ && EngineFactory::WillUseRustEngine(engineConfig)) {
-        const bool attached = static_cast<RustInputEngine*>(engine_.get())
-                                  ->SetUserDictionary(userDictionary_);
-        HOOK_LOG(L"  UserDictionary: config-boundary attach %s",
-                 attached ? L"ok" : L"failed");
-    }
-#endif
+    RecreateEngine(engineConfig);
 
     HOOK_LOG(L"  ApplyConfig: engine recreated (method=%d, modernOrtho=%d, allowZwjf=%d)",
              static_cast<int>(targetMethod),
@@ -4365,7 +4624,7 @@ void HookEngine::RefreshBrowserRouteOnHookThread(bool forceRead, bool notifyCall
              isEffective ? 1 : 0);
     if (routeChanged && notifyCallback && tsfModeCallback_) {
         tsfModeCallback_(isEffective, !isEffective && !excluded,
-                         isEffective && !wasEffective);
+                         isEffective && !wasEffective, true);
     }
     NotifyModeChange();
 }
@@ -4444,11 +4703,16 @@ void HookEngine::ReplayPhysicalKeyEvent(const QueuedPhysicalKey& key) noexcept {
     }
 
     // Main key event (down or up, exactly matching key.isDown)
-    INPUT mainEvent = Output::Internal::MakeKeyEvent(
-        static_cast<WORD>(key.vkCode),
-        /*keyup=*/!key.isDown,
-        static_cast<WORD>(key.scanCode));
-    if ((key.flags & LLKHF_EXTENDED) != 0) {
+    // An injected VK_PACKET carries its character in scanCode; replaying it as
+    // a plain VK_PACKET key event would drop the character.
+    INPUT mainEvent = (key.vkCode == VK_PACKET)
+        ? Output::Internal::MakeUnicodeEvent(
+              static_cast<WCHAR>(key.scanCode), /*keyup=*/!key.isDown)
+        : Output::Internal::MakeKeyEvent(
+              static_cast<WORD>(key.vkCode),
+              /*keyup=*/!key.isDown,
+              static_cast<WORD>(key.scanCode));
+    if (key.vkCode != VK_PACKET && (key.flags & LLKHF_EXTENDED) != 0) {
         mainEvent.ki.dwFlags |= KEYEVENTF_EXTENDEDKEY;
     }
     buf[cursor++] = mainEvent;
@@ -4508,12 +4772,14 @@ void HookEngine::ProcessQueuedKey(const QueuedPhysicalKey& key) {
     }
 }
 
+bool HookEngine::NeedsDrain() const noexcept {
+    return !dispatcher_.IsSending()
+        && (!inputQueue_.Empty() || inputQueue_.HasLostEvents());
+}
+
 void HookEngine::DrainInputQueue() {
     VKEY_ASSERT_HOOK_THREAD();
-    if (isDrainingQueue_ || dispatcher_.IsSending()) {
-        return;
-    }
-    if (inputQueue_.Empty() && !inputQueue_.HasOverflowed() && emergencyCount_ == 0) {
+    if (isDrainingQueue_ || !NeedsDrain()) {
         return;
     }
 
@@ -4524,9 +4790,9 @@ void HookEngine::DrainInputQueue() {
         ~DrainScope() noexcept { flag = false; }
     } drainScope(isDrainingQueue_);
 
-    // Recover from overflow before processing entries (Issue 2)
-    if (inputQueue_.HasOverflowed()) {
-        inputQueue_.ClearOverflow();
+    // Recover only when queued events were actually lost (eviction or OOM rejection).
+    if (inputQueue_.HasLostEvents()) {
+        inputQueue_.ClearLostEvents();
         ResetComposition();
     }
 
@@ -4534,61 +4800,21 @@ void HookEngine::DrainInputQueue() {
     while (!dispatcher_.IsSending() && inputQueue_.Pop(key)) {
         ProcessQueuedKey(key);
 
-        // Check and handle overflow after each transaction, before next entry (Issue 2)
-        if (inputQueue_.HasOverflowed()) {
-            inputQueue_.ClearOverflow();
+        // Check and handle real event loss after each transaction, before next entry.
+        if (inputQueue_.HasLostEvents()) {
+            inputQueue_.ClearLostEvents();
             ResetComposition();
         }
     }
-
-    // Safety net: replay any emergency releases that could not be enqueued during memory exhaustion
-    if (!dispatcher_.IsSending() && emergencyCount_ > 0) {
-        DrainEmergencyReleases();
-    }
-}
-
-void HookEngine::RecordEmergencyRelease(DWORD vkCode, DWORD scanCode, DWORD flags) noexcept {
-    // With PhysicalInputQueue's pending-mask/count invariant intact, UP enqueue
-    // succeeds and this outer fallback is dormant. Keep the safety net for
-    // future queue policies; its VK-ordered drain is not a chronological FIFO.
-    const size_t vk = static_cast<size_t>(vkCode & 0xFF);
-    if (!emergencyPending_.test(vk)) {
-        emergencyPending_.set(vk);
-        ++emergencyCount_;
-    }
-    emergencyReleases_[vk] = QueuedPhysicalKey{
-        .vkCode = vkCode,
-        .scanCode = scanCode,
-        .flags = flags,
-        .isDown = false
-    };
-}
-
-void HookEngine::DrainEmergencyReleases() noexcept {
-    for (size_t vk = 0; vk < emergencyReleases_.size(); ++vk) {
-        if (emergencyPending_.test(vk)) {
-            emergencyPending_.reset(vk);
-            --emergencyCount_;
-            ReplayPhysicalKeyEvent(emergencyReleases_[vk]);
-        }
-    }
-    emergencyCount_ = 0;
 }
 
 void HookEngine::RecordEchoEvent(DWORD vkCode, DWORD scanCode, bool isUp) noexcept {
-    const DWORD now = GetTickCount();
-    if (echoCount_ < kMaxEchoEntries) {
-        echoBuffer_[echoCount_++] = {vkCode, scanCode, isUp, now};
-    } else {
-        for (size_t i = 1; i < kMaxEchoEntries; ++i) {
-            echoBuffer_[i - 1] = echoBuffer_[i];
-        }
-        echoBuffer_[kMaxEchoEntries - 1] = {vkCode, scanCode, isUp, now};
-    }
+    echoBuffer_.Record(vkCode, scanCode, isUp, GetTickCount());
 }
 
 void HookEngine::RecordDispatchedEvents(const INPUT* events, UINT count) noexcept {
     if (!events || count == 0) return;
+    const DWORD now = GetTickCount();
     for (UINT k = 0; k < count; ++k) {
         if (events[k].type != INPUT_KEYBOARD) continue;
         const auto& ki = events[k].ki;
@@ -4598,14 +4824,14 @@ void HookEngine::RecordDispatchedEvents(const INPUT* events, UINT count) noexcep
         if ((ki.dwFlags & KEYEVENTF_UNICODE) != 0) {
             vk = 0xE7; // VK_PACKET
         }
-        RecordEchoEvent(vk, scan, isUp);
+        echoBuffer_.Record(vk, scan, isUp, now);
     }
 }
 
 void HookEngine::RollbackDispatchedEvents(const INPUT* unsentEvents, UINT unsentCount) noexcept {
     // Issue 4: When SendInput partially fails, remove the unsent entries from the tail
     // of echoBuffer_ so they do not falsely match external injected events.
-    if (!unsentEvents || unsentCount == 0 || echoCount_ == 0) return;
+    if (!unsentEvents || unsentCount == 0 || echoBuffer_.Empty()) return;
     for (UINT k = 0; k < unsentCount; ++k) {
         if (unsentEvents[k].type != INPUT_KEYBOARD) continue;
         const auto& ki = unsentEvents[k].ki;
@@ -4615,36 +4841,15 @@ void HookEngine::RollbackDispatchedEvents(const INPUT* unsentEvents, UINT unsent
         if ((ki.dwFlags & KEYEVENTF_UNICODE) != 0) {
             vk = 0xE7; // VK_PACKET
         }
-        for (size_t i = echoCount_; i > 0; --i) {
-            size_t idx = i - 1;
-            if (echoBuffer_[idx].vkCode == vk &&
-                echoBuffer_[idx].isUp == isUp &&
-                (echoBuffer_[idx].scanCode == 0 || scan == 0 || echoBuffer_[idx].scanCode == scan)) {
-                for (size_t j = idx + 1; j < echoCount_; ++j) {
-                    echoBuffer_[j - 1] = echoBuffer_[j];
-                }
-                echoCount_--;
-                break;
-            }
-        }
+        (void)echoBuffer_.Rollback(vk, scan, isUp);
     }
 }
 
 bool HookEngine::ConsumeEchoEvent(DWORD vkCode, DWORD scanCode, bool isUp) noexcept {
     const bool activeMatch = Output::Internal::ConsumeActiveSynthEvent(vkCode, scanCode, isUp);
-    if (echoCount_ == 0) return activeMatch;
-    const DWORD now = GetTickCount();
-    for (size_t i = 0; i < echoCount_; ++i) {
-        if (echoBuffer_[i].vkCode == vkCode &&
-            echoBuffer_[i].isUp == isUp &&
-            (echoBuffer_[i].scanCode == 0 || scanCode == 0 || echoBuffer_[i].scanCode == scanCode) &&
-            (now - echoBuffer_[i].timestamp) < 500) {
-            for (size_t j = i + 1; j < echoCount_; ++j) {
-                echoBuffer_[j - 1] = echoBuffer_[j];
-            }
-            echoCount_--;
-            return true;
-        }
+    if (echoBuffer_.Empty()) return activeMatch;
+    if (echoBuffer_.Consume(vkCode, scanCode, isUp, GetTickCount())) {
+        return true;
     }
     return activeMatch;
 }

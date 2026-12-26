@@ -3058,6 +3058,54 @@ TEST_F(VniModifierSplitGuardTest, Bao_Plus6_Rejected) {
     EXPECT_EQ(engine_->Peek(), L"báo6");
 }
 
+// The rejected mark key stays literal only while the syllable is open. A coda
+// proves it was the mark after all, as "tuafan" does in Telex.
+TEST_F(VniModifierSplitGuardTest, RejectedMark_AppliesOnceCodaClosesRhyme) {
+    struct Case { const wchar_t* keys; const wchar_t* expected; };
+    for (const Case& c : {Case{L"tua26n", L"tuần"}, Case{L"lua56t", L"luật"},
+                          Case{L"chua36n", L"chuẩn"}, Case{L"xua16t", L"xuất"},
+                          Case{L"TUA26N", L"TUẦN"}}) {
+        engine_->Reset();
+        TypeString(*engine_, c.keys);
+        EXPECT_EQ(engine_->Peek(), c.expected);
+        EXPECT_EQ(engine_->Commit(), c.expected);
+    }
+}
+
+TEST_F(VniModifierSplitGuardTest, RejectedMark_StaysLiteralWithoutValidRhyme) {
+    // "cuâk" / "báôn" are not rhymes, and a plain number suffix is not a mark.
+    for (const wchar_t* keys : {L"cua36k", L"cua36 ", L"bao16n", L"tua266n"}) {
+        engine_->Reset();
+        TypeString(*engine_, keys);
+        EXPECT_NE(engine_->Peek().find(L'6'), std::wstring::npos) << engine_->Peek().size();
+    }
+}
+
+TEST_F(VniModifierSplitGuardTest, RejectedMark_StaysUndoneAfterBackspace) {
+    struct Case { const wchar_t* keys; const wchar_t* next; const wchar_t* expected; };
+    for (const Case& c : {Case{L"ta66m", L"n", L"ta6n"}, Case{L"ta88m", L"n", L"ta8n"},
+                          Case{L"ye166n", L"n", L"yé6n"}, Case{L"taaam", L"n", L"taan"},
+                          // Typed once, so the coda still proves it.
+                          Case{L"tua26m", L"n", L"tuần"}, Case{L"tuafam", L"n", L"tuần"}}) {
+        engine_->Reset();
+        TypeString(*engine_, c.keys);
+        engine_->Backspace();
+        TypeString(*engine_, c.next);
+        EXPECT_EQ(engine_->Peek(), c.expected);
+    }
+}
+
+TEST_F(VniModifierSplitGuardTest, RejectedMark_ClassicPlacement) {
+    config_.modernOrtho = false;
+    config_.inputMethod = InputMethod::VNI;
+    TypingEngine engine(config_);
+    TypeString(engine, L"hoa58c");  // "họa" + '8' + 'c'
+    EXPECT_EQ(engine.Peek(), L"hoặc");
+    engine.Reset();
+    TypeString(engine, L"xoa18n");
+    EXPECT_EQ(engine.Peek(), L"xoắn");
+}
+
 // Regression: legitimate VNI circumflex still applies when tone and mod
 // target the same vowel.
 TEST_F(VniModifierSplitGuardTest, Bas_Plus6_Applies) {
@@ -6434,6 +6482,39 @@ TEST_F(AutoRestoreTest, Issue268_AbbreviationsAndCompleteRhymesStayComposed) {
         EXPECT_EQ(engine.Commit(), item.expected);
     }
     EXPECT_TRUE(HasIntentionalStrokeD(std::wstring(L"vddeef"), L"vđề"));
+}
+
+TEST_F(AutoRestoreTest, ToneEscapeAfterBackspaceKeepsRetypedKeys) {
+    // '<' is Backspace. The first tone key outlived the letter Backspace removed,
+    // so escaping it on the retype lost the last key: "pins" committed as "pin".
+    struct Case { const wchar_t* keys; const wchar_t* expected; };
+    const Case cases[] = {{L"pins<ns", L"pins"}, {L"cats<ts", L"cats"},
+        {L"gets<ts", L"gets"}, {L"bans<ngs", L"bangs"}, {L"pinss", L"pins"}};
+    for (const auto& item : cases) {
+        TypingEngine engine(config_);
+        for (const wchar_t* key = item.keys; *key; ++key) {
+            if (*key == L'<') engine.Backspace();
+            else engine.PushChar(*key);
+        }
+        EXPECT_EQ(engine.Peek(), item.expected);
+        EXPECT_EQ(engine.Commit(), item.expected);
+    }
+}
+
+TEST_F(AutoRestoreTest, NgoaoTriphthongTakesTone) {
+    for (const wchar_t* keys : {L"ngoaos", L"ngoaso"}) {
+        TypingEngine engine(config_);
+        TypeString(engine, keys);
+        EXPECT_EQ(engine.Commit(), L"ngoáo");
+    }
+}
+
+TEST_F(AutoRestoreTest, SeedAcceptsUppercaseTildeVowels) {
+    for (const wchar_t* word : {L"CŨNG", L"NGHĨA"}) {
+        TypingEngine engine(config_);
+        EXPECT_TRUE(engine.SeedFromText(word));
+        EXPECT_EQ(engine.Peek(), word);
+    }
 }
 
 }  // namespace

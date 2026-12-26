@@ -315,15 +315,14 @@ static EncodedChar DecodeLoHi(uint32_t value) noexcept {
 static EncodedChar DecodeCompound(uint32_t value) noexcept {
     EncodedChar result;
     uint8_t hi = static_cast<uint8_t>((value >> 8) & 0xFF);
-    uint8_t lo = static_cast<uint8_t>(value & 0xFF);
 
     if (hi < 0x20) {
         // Single precomposed character (e.g., Â=0x00C2, Đ=0x0110)
         result.units[0] = static_cast<wchar_t>(value);
         result.count = 1;
     } else {
-        // Base char (LOBYTE) + combining mark (from HIBYTE index)
-        result.units[0] = static_cast<wchar_t>(lo);
+        // Base char (low 13 bits: ă, ơ, ư need more than a byte) + combining mark
+        result.units[0] = static_cast<wchar_t>(value & 0x1FFF);
         // Map HIBYTE to combining mark: 0x20→0, 0x40→1, 0x60→2, 0x80→3, 0xA0→4
         // But for Ă-based: HIBYTE starts at 0x21 (0x2102, 0x2103)
         // The index is (hi >> 5) - 1
@@ -391,6 +390,32 @@ EncodedChar CodeTableConverter::ConvertChar(wchar_t ch, CodeTable table) noexcep
 
     // Not in map → pass through as-is (ASCII, spaces, digits, consonants)
     return EncodedChar{{ch, 0}, 1};
+}
+
+bool CodeTableConverter::HasCode(wchar_t ch, CodeTable table) noexcept {
+    const auto key = static_cast<uint32_t>(ch);
+    switch (table) {
+        case CodeTable::TCVN3:            return GetTcvn3Map().contains(key);
+        case CodeTable::VNIWindows:       return GetVniMap().contains(key);
+        case CodeTable::UnicodeCompound:  return GetUnicodeCompoundMap().contains(key);
+        case CodeTable::VietnameseLocale: return GetCp1258Map().contains(key);
+        default:                          return false;
+    }
+}
+
+std::array<bool, 256> CodeTableConverter::LetterCodes(CodeTable table) noexcept {
+    constexpr wchar_t kFirstLetter = 0x00C0;  // À
+    constexpr wchar_t kLastLetter = 0x1EF9;   // ỹ
+    std::array<bool, 256> used{};
+    if (IsUnicodeText(table)) return used;
+    for (wchar_t ch = kFirstLetter; ch <= kLastLetter; ++ch) {
+        if (!HasCode(ch, table)) continue;
+        const EncodedChar code = ConvertChar(ch, table);
+        for (uint8_t unit = 0; unit < code.count; ++unit) {
+            if (code.units[unit] >= 0x80) used[code.units[unit] & 0xFF] = true;
+        }
+    }
+    return used;
 }
 
 // ═══════════════════════════════════════════════════════════

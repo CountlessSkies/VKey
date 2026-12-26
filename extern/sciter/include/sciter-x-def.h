@@ -509,6 +509,9 @@ typedef enum SCITER_RT_OPTIONS
                                           //        TRUE by default on Windows 11. Set it to FALSE if window will host child windows.
    SCITER_SET_ROOT_CA = 21,               // hWnd - N/A , const char* certificates, in format acceptable by mbedtls_x509_crt_parse()
 
+   SCITER_ALLOW_DISPLAY_SLEEP_FULLSCREEN = 22, // hWnd - N/A , TRUE/FALSE, full screen windows prevent screen saver and display power-off.
+                                               //        FALSE by default. Set it to TRUE before a window enters full screen mode to enable sleep mode.
+
 } SCITER_RT_OPTIONS;
 
 /**Set various options.
@@ -530,7 +533,7 @@ typedef enum SCITER_RT_OPTIONS
    SCITER_APP_RUN  = 4,     /// scapp mode: load JS and run message pump loop until SCITER_APP_STOP or main window closure, p1 - JS url, p2 - 0 or SciterPrimordialLoader; 
    SCITER_APP_LOOP_ITERATION = 6, /// does single message pump loop iteration, SCITER_APP_LOOP is essentially this:
                                   /// while( SciterExec(SCITER_APP_LOOP_ITERATION,0,0) );
-   SCITER_APP_LOOP_HEARTBIT = 7,  /// checks outstanding tasks and timers,
+   SCITER_APP_LOOP_HEARTBEAT = 7, /// checks outstanding tasks and timers,
                                   /// like SCITER_APP_LOOP_ITERATION but without message processing 
  } SCITER_APP_CMD;
 

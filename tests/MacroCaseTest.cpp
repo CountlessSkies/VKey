@@ -1,6 +1,7 @@
 // VKey - Macro expansion decision unit tests
 // SPDX-License-Identifier: GPL-3.0-only
 
+#include <limits>
 #include <gtest/gtest.h>
 
 #include "core/MacroCase.h"
@@ -35,6 +36,8 @@ struct PlanFixture {
     bool wasFirstCharAutoCapped = false;
     wchar_t trigger = L' ';
     std::size_t threshold = 200;
+    std::wstring committedMacroText;
+    std::size_t committedMacroBsCount = 0;
 
     [[nodiscard]] MacroPlan Run() const {
         PlanInputs in{
@@ -49,6 +52,8 @@ struct PlanFixture {
             .wasFirstCharAutoCapped = wasFirstCharAutoCapped,
             .triggerChar           = trigger,
             .clipboardThreshold    = threshold,
+            .committedMacroText    = committedMacroText,
+            .committedMacroBsCount = committedMacroBsCount,
         };
         return Plan(in, mapper);
     }
@@ -1157,6 +1162,228 @@ TEST(MacroTailInsideWordTest, CombinedQuickStartAndEndExpansionsAllowed) {
     f.crossCommit = false;
     f.trigger = L' ';
     EXPECT_TRUE(f.Run().matched);
+}
+
+TEST(MacroCrossCommitDisplayTest, UndoMacroFollowedByComposedKeyMatchesComposedShortcut) {
+    // Undo macro restored "k" (committedMacroText = "k", macroCrossCommit = true),
+    // then user typed "ee" -> engine composes "ê". Combined screen text is "kê".
+    PlanFixture f;
+    f.table[L"kê"] = L"kê khai";
+    f.raw = L"kee";
+    f.prevComp = L"ê";
+    f.crossCommit = true;
+    f.committedMacroText = L"k";
+    f.trigger = L' ';
+
+    const auto plan = f.Run();
+    ASSERT_TRUE(plan.matched);
+    EXPECT_EQ(plan.shortcut, L"kê");
+    EXPECT_EQ(plan.expansion, L"kê khai");
+    EXPECT_EQ(plan.bsCount, 2u);
+    EXPECT_EQ(ReplacementDocumentText(plan, f.prevComp, true, f.trigger, f.committedMacroText), L"kê");
+}
+
+TEST(MacroCrossCommitDisplayTest, UndoMacroFollowedByComposedKeyMatchesRawShortcutWithDisplayBs) {
+    // Key stored as raw Telex "kee" while screen renders "kê" ("k" + "ê").
+    PlanFixture f;
+    f.table[L"kee"] = L"kê vui";
+    f.raw = L"kee";
+    f.prevComp = L"ê";
+    f.crossCommit = true;
+    f.committedMacroText = L"k";
+    f.trigger = L' ';
+
+    const auto plan = f.Run();
+    ASSERT_TRUE(plan.matched);
+    EXPECT_EQ(plan.shortcut, L"kee");
+    EXPECT_EQ(plan.expansion, L"kê vui");
+    EXPECT_EQ(plan.bsCount, 2u);  // Not 3!
+    EXPECT_EQ(ReplacementDocumentText(plan, f.prevComp, true, f.trigger, f.committedMacroText), L"kê");
+}
+
+TEST(MacroCrossCommitDisplayTest, UndoMacroOrphanTailDoesNotExpandInsideSplitWord) {
+    // Undo macro restored "k", user typed "ee" -> "kê". Macro on "ê" must NOT
+    // fire inside "kê" even though previousComposition alone is "ê".
+    PlanFixture f;
+    f.table[L"ê"] = L"ếch";
+    f.raw = L"kee";
+    f.prevComp = L"ê";
+    f.crossCommit = true;
+    f.committedMacroText = L"k";
+    f.trigger = L' ';
+
+    EXPECT_FALSE(f.Run().matched);
+}
+
+// #264: a committed word whose trigger was backspaced away, then typed on
+// ("bb" + Space + Backspace + "h"). The hook seeds the dropped word as the
+// committed prefix; the engine composes only the new letters.
+TEST(MacroCrossCommitDisplayTest, LetterGluedToCommittedWordCompletesShortcut) {
+    PlanFixture f;
+    f.table[L"bbh"] = L"bún bò Huế";
+    f.raw = L"bbh";
+    f.prevComp = L"h";
+    f.crossCommit = true;
+    f.committedMacroText = L"bb";
+    f.committedMacroBsCount = 2;
+    f.trigger = L' ';
+
+    const auto plan = f.Run();
+    ASSERT_TRUE(plan.matched);
+    EXPECT_EQ(plan.shortcut, L"bbh");
+    EXPECT_EQ(plan.bsCount, 3u);
+    EXPECT_EQ(ReplacementDocumentText(plan, f.prevComp, true, f.trigger, f.committedMacroText), L"bbh");
+}
+
+TEST(MacroCrossCommitDisplayTest, ShortcutGluedToCommittedWordDoesNotExpand) {
+    // Screen reads "xinko": macro "ko" must not fire on the tail.
+    PlanFixture f;
+    f.table[L"ko"] = L"không";
+    f.raw = L"xinko";
+    f.prevComp = L"ko";
+    f.crossCommit = true;
+    f.committedMacroText = L"xin";
+    f.committedMacroBsCount = 3;
+    f.trigger = L' ';
+
+    EXPECT_FALSE(f.Run().matched);
+}
+
+TEST(MacroCrossCommitDisplayTest, CompositionAfterSeparatorMatchesOnItsOwn) {
+    struct Case {
+        const wchar_t* committed;
+        const wchar_t* raw;
+        const wchar_t* comp;
+        const wchar_t* key;
+    };
+    const Case cases[] = {
+        {L"tp ", L"tp bbh", L"bbh", L"bbh"},
+        {L"Nội-", L"Nooij-tphcm", L"tphcm", L"tphcm"},
+        {L"và/", L"vaf/bbh", L"bbh", L"bbh"},
+    };
+    for (const auto& c : cases) {
+        PlanFixture f;
+        f.table[L"tp hcm"] = L"Thành phố Hồ Chí Minh";
+        f.table[c.key] = L"bún bò Huế";
+        f.raw = c.raw;
+        f.prevComp = c.comp;
+        f.crossCommit = true;
+        f.committedMacroText = c.committed;
+        f.trigger = L' ';
+
+        const auto plan = f.Run();
+        ASSERT_TRUE(plan.matched) << c.raw;
+        EXPECT_EQ(plan.shortcut, c.comp) << c.raw;
+        EXPECT_EQ(plan.bsCount, std::wstring(c.comp).size()) << c.raw;
+        EXPECT_EQ(ReplacementDocumentText(plan, f.prevComp, true, f.trigger, f.committedMacroText),
+                  c.comp) << c.raw;
+    }
+}
+
+TEST(MacroCrossCommitDisplayTest, SplitWordStillMatchesCombinedKey) {
+    PlanFixture f;
+    f.table[L"kê"] = L"kê khai";
+    f.table[L"ê"] = L"ếch";
+    f.raw = L"kee";
+    f.prevComp = L"ê";
+    f.crossCommit = true;
+    f.committedMacroText = L"k";
+    f.trigger = L' ';
+
+    const auto plan = f.Run();
+    ASSERT_TRUE(plan.matched);
+    EXPECT_EQ(plan.shortcut, L"kê");
+    EXPECT_EQ(plan.bsCount, 2u);
+}
+
+TEST(MacroCrossCommitDisplayTest, MultiWordCrossCommitWithComposedTailUsesDisplayCountsAndDocText) {
+    // Multi-word macro "đây chào" / "ddaay chaof": both first word and tail underwent Telex compression.
+    PlanFixture f;
+    f.table[L"đây chào"] = L"xin kính chào";
+    f.raw = L"ddaay chaof";
+    f.prevComp = L"chào";
+    f.crossCommit = true;
+    f.committedMacroText = L"đây ";
+    f.trigger = L' ';
+
+    const auto plan = f.Run();
+    ASSERT_TRUE(plan.matched);
+    EXPECT_EQ(plan.shortcut, L"đây chào");
+    EXPECT_EQ(plan.bsCount, 8u);
+    EXPECT_EQ(ReplacementDocumentText(plan, f.prevComp, true, f.trigger, f.committedMacroText), L"đây chào");
+
+    // Also verify raw-key table entry yields exact display bsCount & TSF doc text.
+    PlanFixture fRaw = f;
+    fRaw.table.clear();
+    fRaw.table[L"ddaay chaof"] = L"xin kính chào";
+    const auto rawPlan = fRaw.Run();
+    ASSERT_TRUE(rawPlan.matched);
+    EXPECT_EQ(rawPlan.bsCount, 8u);
+    EXPECT_EQ(ReplacementDocumentText(rawPlan, fRaw.prevComp, true, fRaw.trigger, fRaw.committedMacroText),
+              L"đây chào");
+}
+
+TEST(MacroCrossCommitDisplayTest, NonUnicodeCrossCommitUsesCommittedBsPlusEncodedCompWidths) {
+    PlanFixture f;
+    f.table[L"đây chào"] = L"expanded";
+    f.raw = L"ddaay chaof";
+    f.prevComp = L"chào";
+    f.widths = {1, 1, 2, 1};  // simulated multi-byte encoding widths summing to 5
+    f.codeTable = CodeTable::VNIWindows;
+    f.crossCommit = true;
+    f.committedMacroText = L"đây ";
+    f.committedMacroBsCount = 6;  // e.g. encoded "đây " = 6 keystrokes/bytes
+    f.trigger = L' ';
+
+    const auto plan = f.Run();
+    ASSERT_TRUE(plan.matched);
+    EXPECT_EQ(plan.bsCount, 11u);  // 6 + 5
+}
+
+TEST(MacroCrossCommitDisplayTest, CrossCommitDisplayWithPendingPunctuationTrigger) {
+    PlanFixture f;
+    f.table[L"kê."] = L"kê khai.";
+    f.raw = L"kee.";
+    f.prevComp = L"ê";
+    f.crossCommit = true;
+    f.committedMacroText = L"k";
+    f.trigger = L'.';
+
+    const auto plan = f.Run();
+    ASSERT_TRUE(plan.matched);
+    EXPECT_TRUE(plan.isPartOfMacro);
+    EXPECT_EQ(plan.shortcut, L"kê.");
+    EXPECT_EQ(plan.bsCount, 2u);
+    EXPECT_EQ(ReplacementDocumentText(plan, f.prevComp, true, f.trigger, f.committedMacroText), L"kê");
+}
+
+// ── ReplaceBatchLength: splitting a macro line by a channel's budget ────────
+TEST(ReplaceBatchLengthTest, WholeTextWhenItFits) {
+    EXPECT_EQ(ReplaceBatchLength(2, std::wstring(116, L'a'), 118), 116u);
+    EXPECT_EQ(ReplaceBatchLength(0, L"", 118), 0u);
+}
+
+TEST(ReplaceBatchLengthTest, FirstBatchLeavesRoomForTheBackspaces) {
+    EXPECT_EQ(ReplaceBatchLength(2, std::wstring(150, L'a'), 118), 116u);
+    EXPECT_EQ(ReplaceBatchLength(0, std::wstring(150, L'a'), 118), 118u);
+}
+
+TEST(ReplaceBatchLengthTest, BackspacesAloneWhenTheyFillTheBudget) {
+    EXPECT_EQ(ReplaceBatchLength(118, std::wstring(150, L'a'), 118), 0u);
+    EXPECT_EQ(ReplaceBatchLength(500, std::wstring(150, L'a'), 118), 0u);
+}
+
+TEST(ReplaceBatchLengthTest, DoesNotSplitASurrogatePair) {
+    std::wstring text(117, L'a');
+    text += L"\xD83D\xDE00";  // U+1F600 straddles the 118 boundary
+    text += std::wstring(10, L'b');
+    EXPECT_EQ(ReplaceBatchLength(0, text, 118), 117u);
+    EXPECT_EQ(ReplaceBatchLength(0, std::wstring_view(text).substr(117), 118), 12u);
+}
+
+TEST(ReplaceBatchLengthTest, UnlimitedChannelTakesEverything) {
+    const std::size_t unlimited = (std::numeric_limits<std::size_t>::max)();
+    EXPECT_EQ(ReplaceBatchLength(3, std::wstring(5000, L'a'), unlimited), 5000u);
 }
 
 }  // namespace

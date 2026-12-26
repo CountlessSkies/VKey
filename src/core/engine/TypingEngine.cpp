@@ -242,7 +242,12 @@ void TypingEngine::PushKeyImpl(wchar_t keyChar, bool uppercase) {
     // via ClassifyKey; stale customKeyMap entries left over from a previous
     // UserDefined session must not silently override the base.
     TypingAction action = ResolveKeyAction(lower);
-    if (isVniDigitSequence) action = TypingAction::None;
+    if (isVniDigitSequence) {
+        // `yen1` leaves a literal digit, so the circumflex key of `yen16` looks
+        // like a number sequence until the pending tone is considered.
+        if (CompletePendingYeTone(action)) return;
+        action = TypingAction::None;
+    }
 
     // W7.1+: PostClassify dispatch (Tone:10, Modifier:20, QuickEndConsonant:30).
     // Re-snapshot engine-local gate inputs in case PreClassify mutated them.
@@ -260,7 +265,7 @@ void TypingEngine::PushKeyImpl(wchar_t keyChar, bool uppercase) {
 
     // 3. Regular character (Tone, Modifier, QuickStart, QuickEnd all handled
     // via the rule registry above).
-    if (CompletePendingCircumflex(keyChar, lower, isUpper)) return;
+    if (CompletePendingVowelMark(keyChar, lower, isUpper)) return;
     ProcessChar(keyChar, lower, isUpper);
     FinalizeRegularChar();
 }
@@ -619,27 +624,39 @@ void TypingEngine::FinalizeRegularChar() {
     if (IsTelexMode()) CheckZwjfInitialBias(states_.data(), states_.size(), config_, engProt_);
 }
 
-bool TypingEngine::CompletePendingCircumflex(wchar_t keyChar, wchar_t lower, bool uppercase) {
-    // An open syllable may reject a repeated vowel as a typo. A subsequent
-    // rhyme closure can prove that it was the circumflex key after all.
+bool TypingEngine::CompletePendingVowelMark(wchar_t keyChar, wchar_t lower, bool uppercase) {
+    // An open syllable may reject a mark key as a typo: the repeated vowel of
+    // "cuar" + 'a', the VNI digit of "cua3" + '6'. A subsequent rhyme closure
+    // can prove that it was the mark after all.
     // Keep the rejected spelling literal until the complete candidate validates.
     const size_t count = states_.size();
     if (!config_.spellCheckEnabled || escape_.isEscaped() || count < 3 ||
         count > kVowelCap || rawInput_.size() < 3) return false;
     const auto& literal = states_.back();
     const auto& vowel = states_[count - 2];
-    if (literal.base != vowel.base || literal.mod != Modifier::None ||
-        vowel.mod != Modifier::None || literal.HasTone() ||
-        (vowel.base != L'a' && vowel.base != L'e' && vowel.base != L'o') ||
-        literal.rawIdx != rawInput_.size() - 2) return false;
+    if (literal.mod != Modifier::None || vowel.mod != Modifier::None ||
+        literal.HasTone() || literal.rawIdx != rawInput_.size() - 2) return false;
     const TypingAction previous = ResolveKeyAction(towlower(rawInput_[literal.rawIdx]));
-    if (ActionToVowel(previous) != vowel.base ||
-        (previous != TypingAction::CircumflexA && previous != TypingAction::CircumflexE &&
-         previous != TypingAction::CircumflexO)) return false;
+    const bool takesCircumflex =
+        vowel.base == L'a' || vowel.base == L'e' || vowel.base == L'o';
+    Modifier mark = Modifier::None;
+    if (previous == TypingAction::VniBreve) {
+        if (vowel.base == L'a') mark = Modifier::Breve;
+    } else if (takesCircumflex &&
+               (previous == TypingAction::VniCircumflex ||
+                (ActionToVowel(previous) == vowel.base && literal.base == vowel.base))) {
+        mark = Modifier::Circumflex;
+    }
+    if (mark == Modifier::None) return false;
+    // The same key earlier in this vowel means the user undid the mark ("ta66"). Backspace
+    // clears the escape latch, but not what was typed.
+    for (size_t i = vowel.rawIdx + 1; i < literal.rawIdx; ++i) {
+        if (ResolveKeyAction(towlower(rawInput_[i])) == previous) return false;
+    }
     std::array<CharState, kVowelCap> saved;
     std::copy_n(states_.begin(), count, saved.begin());
     states_.pop_back();
-    SetVowelMod(count - 2, Modifier::Circumflex);
+    SetVowelMod(count - 2, mark);
     RelocateToneToTarget();
     ProcessChar(keyChar, lower, uppercase);
     if (Phonology::ValidateSyllableState(states_.data(), states_.size(), config_.allowZwjf)
@@ -657,7 +674,9 @@ bool TypingEngine::CompletePendingYeTone(TypingAction action) {
     // Vietnamese intent, even when the coda was typed between the two marks.
     // Repeated/escaped actions never acquire that permission.
     const size_t count = states_.size();
-    if (action != TypingAction::CircumflexE || escape_.isEscaped() ||
+    const bool isCircumflexKey = action == TypingAction::CircumflexE ||
+                                 action == TypingAction::VniCircumflex;
+    if (!isCircumflexKey || escape_.isEscaped() ||
         count < 3 || count >= kVowelCap || rawInput_.size() != count + 1 ||
         states_[0].base != L'y' || states_[1].base != L'e') return false;
     size_t toneIndex = SIZE_MAX;
@@ -2047,6 +2066,14 @@ void TypingEngine::Backspace() {
     states_.pop_back();
     if (rawInput_.size() > rawTarget) {
         rawInput_.resize(rawTarget);
+        // A tone typed after the removed letter sat on an earlier vowel. Its raw
+        // slot is gone; keeping the index would let a later tone escape write
+        // past the end of rawInput_ and drop that key on commit.
+        for (CharState& state : states_) {
+            if (state.toneRawIdx != SIZE_MAX && state.toneRawIdx >= rawTarget) {
+                state.toneRawIdx = SIZE_MAX;
+            }
+        }
     }
     // escRawHistory tracks keystrokes 1:1. Normal BS pops 1 entry — matches
     // a user BS removing 1 displayed char. When the composition fully empties

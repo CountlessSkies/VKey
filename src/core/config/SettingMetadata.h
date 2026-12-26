@@ -55,16 +55,16 @@ inline constexpr const wchar_t* kIconStyleItemsEn[] = {
     L"Default color", L"Dark", L"Light", L"Custom", L"Auto", nullptr
 };
 inline constexpr const wchar_t* kStartupModeItemsVi[] = {
-    L"Tiếng Việt", L"Tiếng Anh", L"Ghi nhớ", nullptr
+    L"Tiếng Việt", L"Tiếng Anh", nullptr
 };
 inline constexpr const wchar_t* kStartupModeItemsEn[] = {
-    L"Vietnamese", L"English", L"Remember", nullptr
+    L"Vietnamese", L"English", nullptr
 };
 inline constexpr const wchar_t* kStartupDelayItemsVi[] = {
-    L"Không trễ (0s)", L"3 giây", L"5 giây", L"10 giây", L"15 giây", L"30 giây", L"60 giây", nullptr
+    L"0 giây", L"3 giây", L"5 giây", L"10 giây", L"15 giây", L"30 giây", L"60 giây", nullptr
 };
 inline constexpr const wchar_t* kStartupDelayItemsEn[] = {
-    L"No delay (0s)", L"3 seconds", L"5 seconds", L"10 seconds", L"15 seconds", L"30 seconds", L"60 seconds", nullptr
+    L"0 seconds", L"3 seconds", L"5 seconds", L"10 seconds", L"15 seconds", L"30 seconds", L"60 seconds", nullptr
 };
 inline constexpr uint8_t kStartupDelayValues[] = {
     0, 3, 5, 10, 15, 30, 60
@@ -134,16 +134,16 @@ inline constexpr SettingMeta kSettings[] = {
               L"Phát âm báo khi chuyển đổi ngôn ngữ",
               L"Play sound when switching language",                     2211, 0, 1),
     NK_TYPING("suggest-keep-chars",   suggestKeepChars,
-              "BS giữ chữ khi có gợi ý", "BS keeps chars on suggest",
-              L"Tắt chèn ký tự mồi (U+202F) khi biến đổi dấu hoặc tự khôi phục phím trên trình duyệt. Bật tùy chọn này nếu bị mất ký tự khi gõ trong ô Email, OTP hoặc số điện thoại ở chế độ Hook.",
-              L"Skip injecting the Unicode bait character (U+202F) during tone transforms and auto-restore in browsers. Enable this if characters are skipped in strict email, number, or OTP fields under Hook mode.",
+              "Không chèn ký tự mồi", "No bait character",
+              L"Chỉ áp dụng cho chế độ Hook. Không chèn ký tự mồi (U+202F) khi đặt dấu hoặc tự khôi phục phím trên trình duyệt. Bật nếu bị mất ký tự trong ô Email, OTP hoặc số điện thoại. Hạn chế: khi bật, đặt dấu trên thanh địa chỉ đang hiện gợi ý có thể sai (naa → naâ).",
+              L"Hook mode only. Skips the Unicode bait character (U+202F) on tone transforms and auto-restore in browsers. Enable it if characters go missing in strict email, OTP or phone fields. Limitation: while on, tone marks typed in an address bar that is showing a suggestion can come out wrong (naa → naâ).",
                                                                          2220, 0, 1),
     NK_TYPING("smart-switch",         smartSwitch,
-              "Lưu chế độ gõ theo app",   "Smart input switch",
+              "Lưu chế độ gõ theo app",   "Remember E/V mode per app",
               L"Tự động ghi nhớ chế độ gõ cho từng ứng dụng",
               L"Auto-remember input mode per app",                       2206, 0, 1),
     NK_TYPING("exclude-apps",         excludeApps,
-              "Khoá chế độ E/V theo app",        "Exclude apps",
+              "Khoá chế độ E/V theo app",        "Lock E/V mode per app",
               L"Khoá cứng chế độ gõ E hoặc V cho từng ứng dụng (vô hiệu hoá phím chuyển khi ở trong app)",
               L"Lock E or V typing mode for each application (disables hotkeys inside the app)",                     2207, 0, 1),
     NK_ACTION("btn-exclude-apps",     "...", "",
@@ -165,8 +165,8 @@ inline constexpr SettingMeta kSettings[] = {
     NK_ACTION("btn-spell-exclusions", "Loại trừ chính tả...", "Spell exclusions...",
               nullptr, nullptr,                                          2801, 0, 1),
     NK_ACTION("btn-hotkeys",          "Cấu hình phím tắt", "Configure hotkeys",
-              L"Quản lý phím gán cho 3 thao tác: hủy đang gõ, bỏ qua gõ tắt, bật/tắt bộ gõ",
-              L"Manage triggers for 3 intents: cancel composition, skip macro, toggle IME",
+              L"Quản lý phím gắn với các chức năng: hủy từ đang gõ, bỏ qua gõ tắt, tạm tắt bộ gõ, chế độ game.",
+              L"Hotkeys for: cancel composition, skip macro, temporarily disable IME, game mode.",
                                                                          2506, 0, 1),
 
     // ── Tab 1: Gõ tắt (col 0) ──
@@ -179,18 +179,17 @@ inline constexpr SettingMeta kSettings[] = {
     NK_TYPING("auto-caps-macro",      autoCapsMacro,
               "Tự động viết hoa theo phím", "Auto capitalize macros",
               nullptr, nullptr,                                          2219, 1, 0),
-    NK_TYPING_CHILD("macro-undo-backspace", macroUndoOnBackspace,
-              "Khôi phục bằng Backspace", "Undo macro on Backspace",
-              L"Sau khi bung nội dung gõ tắt, nhấn Backspace sẽ khôi phục lại từ gõ tắt ban đầu",
-              L"Pressing Backspace right after macro expansion restores the typed shortcut",
-                                                                         2223, 1, 0,
-              "use-macro"),
     NK_TYPING_CHILD("macro-title-case", macroTitleCase,
               "Viết hoa đầu từng từ", "Capitalize each word",
               L"Gõ Bbh → Bún Bò Huế. Khi tắt: Bbh → Bún bò Huế. Không áp dụng cho viết hoa đầu câu tự động.",
               L"Type Bbh → Bún Bò Huế. When off: Bbh → Bún bò Huế. Does not affect sentence auto-caps.",
                                                                          2222, 1, 0,
               "auto-caps-macro"),
+    NK_TYPING("macro-undo-backspace", macroUndoOnBackspace,
+              "Khôi phục bằng Backspace", "Undo macro on Backspace",
+              L"Sau khi bung, Backspace đầu tiên xoá dấu cách hoặc dấu câu vừa gõ; Backspace tiếp theo, ngay sau nội dung đã bung, khôi phục lại từ gõ tắt. Vẫn dùng được sau khi gõ thêm vài từ rồi xoá ngược về đó. Giữ Backspace thì không khôi phục, chỉ xoá như bình thường",
+              L"After a shortcut expands, the first Backspace deletes the space or punctuation you typed; the next one, right after the expanded text, restores the typed shortcut. This still works after typing a few more words and deleting back to it. Holding Backspace never restores it; it just deletes as usual",
+                                                                         2223, 1, 0),
     NK_ACTION("btn-macro-table",      "Bảng gõ tắt", "Macro Table",
               nullptr, nullptr,                                          2503, 1, 0),
 
@@ -233,8 +232,8 @@ inline constexpr SettingMeta kSettings[] = {
               kStartupModeItemsVi, kStartupModeItemsEn),
     NK_DROPDOWN("startup-delay",      startupDelay,
               "Trì hoãn khởi động",   "Startup delay",
-              L"Trì hoãn một khoảng thời gian khi khởi động cùng Windows để tránh xung đột phím với các phần mềm khác",
-              L"Delay startup when running with Windows to prevent hook conflicts with other apps", 2413, 2, 0,
+              L"Trì hoãn một khoảng thời gian khi khởi động cùng Windows để tránh xung đột phím với các phần mềm khác. 0 giây = không trễ",
+              L"Delay startup when running with Windows to prevent hook conflicts with other apps. 0 seconds = no delay", 2413, 2, 0,
               kStartupDelayItemsVi, kStartupDelayItemsEn),
     NK_SYSTEM("show-on-startup",      showOnStartup,
               "Bật bảng này khi khởi động", "Show window on startup",
@@ -302,22 +301,6 @@ inline constexpr SettingMeta kSettings[] = {
 inline constexpr size_t kSettingsCount = sizeof(kSettings) / sizeof(kSettings[0]);
 
 // ── Lookup functions ───────────────────────────────────────────────
-
-/// Find setting by Sciter DOM id string. Returns nullptr if not found.
-[[nodiscard]] inline constexpr const SettingMeta* FindSetting(const wchar_t* id) noexcept {
-    for (size_t i = 0; i < kSettingsCount; ++i) {
-        // constexpr-friendly wchar_t comparison
-        const wchar_t* a = kSettings[i].id;
-        const wchar_t* b = id;
-        bool match = true;
-        while (*a || *b) {
-            if (*a != *b) { match = false; break; }
-            ++a; ++b;
-        }
-        if (match) return &kSettings[i];
-    }
-    return nullptr;
-}
 
 /// Find setting by Win32 control ID. Returns nullptr if not found.
 [[nodiscard]] inline constexpr const SettingMeta* FindSettingByControlId(uint16_t controlId) noexcept {

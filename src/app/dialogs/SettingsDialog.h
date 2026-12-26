@@ -75,6 +75,7 @@ private:
 
     void loadSettings();
     void saveSettings();       // Immediate SharedState + deferred TOML
+    void refreshFieldsEditedElsewhere();
     void syncToSharedState();  // Immediate: SharedState + ConfigEvent
     void saveToToml();         // Deferred: TOML file write
     void saveUISettings();
@@ -133,6 +134,7 @@ private:
     bool isPinned_ = false;
     bool forceLightTheme_ = false;
     bool wasMinimized_ = false; // Track minimization to force repaint on restore
+    int lastLoggedTopmost_ = -1;
 
     // #226: cached result of measureMaxAdvancedContentHeight(), computed once the
     // first time the Advanced panel is actually shown (measuring needs the panel's

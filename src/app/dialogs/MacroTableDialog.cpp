@@ -7,6 +7,8 @@
 #include "core/Strings.h"
 #include "core/WinStrings.h"
 #include "helpers/AppHelpers.h"
+#include "app/helpers/MacroTextFormat.h"
+#include "app/helpers/ListImport.h"
 #include "sciter-x-dom.hpp"
 #include <algorithm>
 #include <vector>
@@ -204,37 +206,10 @@ void MacroTableDialog::importMacros() {
     );
     if (path.empty()) return;
 
-    int msgboxID = MessageBoxW(
-        get_hwnd(),
-        S(StringId::IMPORT_KEEP_EXISTING),
-        L"VKey",
-        MB_ICONEXCLAMATION | MB_YESNO
-    );
+    const ImportMode mode = AskImportMode(get_hwnd());
+    if (mode == ImportMode::Cancel) return;
 
-    bool append = (msgboxID == IDYES);
-    if (!append) {
-        macros_.clear();
-    }
-
-    // Read UTF-8 file
-    std::ifstream infile(path);
-    if (!infile.is_open()) return;
-
-    ParseConfigLines(infile, [&](const std::string& line) {
-        // Split on first ':' (key:value format).
-        auto pos = line.find(':');
-        if (pos == std::string::npos || pos == 0) return;
-
-        std::string key = line.substr(0, pos);
-        std::string value = line.substr(pos + 1);
-        if (value.empty()) return;
-
-        std::wstring wKey = Utf8ToWide(key);
-        std::wstring wVal = Utf8ToWide(value);
-        if (wKey.empty() || wVal.empty()) return;
-
-        macros_[wKey] = wVal;
-    });
+    if (!ImportListFile(get_hwnd(), path, mode, macros_, ImportMacros)) return;
 
     populateList();
     persistAndSignal();
@@ -249,19 +224,11 @@ void MacroTableDialog::exportMacros() {
     );
     if (path.empty()) return;
 
-    // Sort entries for consistent output
-    std::vector<std::pair<std::wstring, std::wstring>> sorted(macros_.begin(), macros_.end());
-    std::sort(sorted.begin(), sorted.end());
 
     std::ofstream outfile(path);
     if (!outfile.is_open()) return;
 
-    // Write OpenKey-compatible header
-    outfile << ";Compatible OpenKey Macro Data file*** version=1 ***\n";
-
-    for (auto& [key, value] : sorted) {
-        outfile << WideToUtf8(key) << ":" << WideToUtf8(value) << "\n";
-    }
+    outfile << ExportMacros(macros_);
 }
 
 }  // namespace NextKey

@@ -62,7 +62,7 @@ namespace FeatureFlags {
     constexpr uint32_t AUTO_CAPS_MACRO       = 0x00010000;
     constexpr uint32_t ALLOW_ENGLISH_BYPASS  = 0x00020000;
     constexpr uint32_t DEBUG_LOG_ENABLED     = 0x00040000;  // Settings → System → "Bật debug log"
-    constexpr uint32_t SUGGEST_KEEP_CHARS    = 0x00080000;  // Settings → Bảng gõ → "BS giữ chữ khi có gợi ý"
+    constexpr uint32_t SUGGEST_KEEP_CHARS    = 0x00080000;  // Settings → Bảng gõ → "Không chèn ký tự mồi" (Hook only)
     constexpr uint32_t HIDE_PREEDIT_UNDERLINE = 0x00100000; // Settings → Bảng gõ → TSF preedit styling
     constexpr uint32_t MACRO_TITLE_CASE      = 0x00200000; // Settings → Gõ tắt → "Viết hoa đầu từng từ"
     constexpr uint32_t MACRO_UNDO_ON_BACKSPACE = 0x00400000; // Settings → Gõ tắt → Undo macro on Backspace
@@ -502,6 +502,18 @@ inline void DecodeFeatureFlags(uint32_t flags, TypingConfig& config) noexcept {
     config.suggestKeepChars    = (flags & FeatureFlags::SUGGEST_KEEP_CHARS) != 0;
     config.hidePreeditUnderline = (flags & FeatureFlags::HIDE_PREEDIT_UNDERLINE) != 0;
     config.macroUndoOnBackspace = (flags & FeatureFlags::MACRO_UNDO_ON_BACKSPACE) != 0;
+}
+
+/// Copy the TypingConfig-derived runtime fields into a SharedState snapshot.
+/// Leaves flags, hotkeys, optimizeLevel and configGeneration to the caller.
+/// diagFlags carries the hidden `[debug] perf_histogram` toggle so the hook
+/// thread can pick it up in QuickSyncFromSharedState without a TOML re-parse.
+inline void ApplyConfigToSharedState(SharedState& state, const TypingConfig& config) noexcept {
+    state.inputMethod = static_cast<uint8_t>(config.inputMethod);
+    state.spellCheck = static_cast<uint8_t>(config.GetSpellCheckLevel());
+    state.codeTable = static_cast<uint8_t>(config.codeTable);
+    state.SetFeatureFlags(EncodeFeatureFlags(config));
+    state.diagFlags = config.perfHistogramEnabled ? DiagFlags::PERF_HISTOGRAM : 0;
 }
 
 }  // namespace NextKey

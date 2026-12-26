@@ -8,6 +8,7 @@
 #pragma once
 
 #include "core/config/TypingConfig.h"
+#include <array>
 #include <cstdint>
 #include <string>
 
@@ -27,6 +28,21 @@ namespace CodeTableConverter {
 /// For CodeTable::Unicode, returns the character as-is (1 unit, zero overhead).
 /// For non-Vietnamese characters (ASCII, spaces, digits), returns as-is in all tables.
 [[nodiscard]] EncodedChar ConvertChar(wchar_t ch, CodeTable table) noexcept;
+
+/// True when `table` has a code of its own for `ch`. ConvertChar returns every
+/// other character unchanged, which looks the same as a letter stored as itself.
+[[nodiscard]] bool HasCode(wchar_t ch, CodeTable table) noexcept;
+
+/// True when text in this table needs Unicode storage (a UTF-8 file). The other
+/// tables fit one byte per unit.
+[[nodiscard]] constexpr bool IsUnicodeText(CodeTable table) noexcept {
+    return table == CodeTable::Unicode || table == CodeTable::UnicodeCompound;
+}
+
+/// Codes 0x80-0xFF that spell Vietnamese in a one-byte table, as a letter or as the mark
+/// after one. Any other character written with them would read back as Vietnamese.
+/// All false for Unicode tables.
+[[nodiscard]] std::array<bool, 256> LetterCodes(CodeTable table) noexcept;
 
 /// Decode an encoded string back to Unicode.
 [[nodiscard]] std::wstring DecodeString(const std::wstring& input, CodeTable from) noexcept;

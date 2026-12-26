@@ -2,9 +2,13 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 #include "ClassicMacroTableDialog.h"
+#include "ClassicModal.h"
+#include "app/helpers/MacroTextFormat.h"
 #include "core/config/ConfigManager.h"
 #include "core/CrashLog.h"
 #include "app/helpers/AppHelpers.h"
+#include "app/helpers/ListImport.h"
+#include "core/Strings.h"
 
 #include <windowsx.h>
 #include <algorithm>
@@ -33,16 +37,14 @@ enum {
 // ════════════════════════════════════════════════════════════
 
 bool ClassicMacroTableDialog::Show(HINSTANCE hInstance, HWND parent, bool forceLightTheme) {
+    // Every window saves its own copy of the whole table: a second one would drop
+    // the macros added in the first.
+    if (RaiseIfOpen(kClassName)) return false;
+
     ClassicMacroTableDialog dlg;
     if (!dlg.Init(hInstance, parent, forceLightTheme)) return false;
 
-    MSG msg{};
-    while (GetMessageW(&msg, nullptr, 0, 0)) {
-        if (!IsDialogMessageW(dlg.hwnd_, &msg)) {
-            TranslateMessage(&msg);
-            DispatchMessageW(&msg);
-        }
-    }
+    RunModalLoop(dlg.hwnd_, parent);
     return dlg.modified_;
 }
 
@@ -66,7 +68,7 @@ bool ClassicMacroTableDialog::Init(HINSTANCE hInstance, HWND parent, bool forceL
     RegisterClassExW(&wc);
 
     DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU;
-    hwnd_ = CreateWindowExW(WS_EX_TOPMOST, kClassName, L"Bảng gõ tắt",
+    hwnd_ = CreateWindowExW(WS_EX_TOPMOST, kClassName, Localized(L"Bảng gõ tắt", L"Macro Table"),
         style, CW_USEDEFAULT, CW_USEDEFAULT, 400, 300,
         parent, nullptr, hInstance, this);
     if (!hwnd_) return false;
@@ -118,11 +120,11 @@ void ClassicMacroTableDialog::CreateControls() {
 
     LVCOLUMNW col{};
     col.mask = LVCF_TEXT | LVCF_WIDTH;
-    col.pszText = const_cast<wchar_t*>(L"Phím tắt");
+    col.pszText = const_cast<wchar_t*>(Localized(L"Phím tắt", L"Shortcut"));
     col.cx = Dpi(100);
     ListView_InsertColumn(listView_, 0, &col);
 
-    col.pszText = const_cast<wchar_t*>(L"Nội dung");
+    col.pszText = const_cast<wchar_t*>(Localized(L"Nội dung", L"Content"));
     col.cx = cw - Dpi(100 + 24);
     ListView_InsertColumn(listView_, 1, &col);
     y += listH + gap;
@@ -139,7 +141,7 @@ void ClassicMacroTableDialog::CreateControls() {
     SendMessageW(editKey_, EM_SETLIMITTEXT, 32, 0);
     theme_.ApplyModernEntryStyle(editKey_);
 
-    btnAdd_ = CreateWindowExW(0, L"BUTTON", L"Thêm",
+    btnAdd_ = CreateWindowExW(0, L"BUTTON", S(StringId::BUTTON_ADD),
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
         x + cw - addW, y, addW, editH,
         hwnd_, reinterpret_cast<HMENU>(IDC_BTN_ADD), hInstance_, nullptr);
@@ -159,7 +161,7 @@ void ClassicMacroTableDialog::CreateControls() {
     int chkY = y;
     int chkH = Dpi(20);
     int lblW = Dpi(100);
-    lblTrigger_ = CreateWindowExW(0, L"STATIC", L"Phím kích hoạt:",
+    lblTrigger_ = CreateWindowExW(0, L"STATIC", Localized(L"Phím kích hoạt:", L"Trigger keys:"),
         WS_CHILD | WS_VISIBLE | SS_LEFT,
         x, chkY, lblW, chkH, hwnd_, nullptr, hInstance_, nullptr);
 
@@ -184,7 +186,7 @@ void ClassicMacroTableDialog::CreateControls() {
     cbX += wTab;
 
     int wDir = Dpi(90);
-    chkDir_ = CreateWindowExW(0, L"BUTTON", L"Điều hướng",
+    chkDir_ = CreateWindowExW(0, L"BUTTON", Localized(L"Điều hướng", L"Arrows"),
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
         cbX, chkY, wDir, chkH, hwnd_, reinterpret_cast<HMENU>(IDC_CHK_DIR), hInstance_, nullptr);
     
@@ -192,13 +194,13 @@ void ClassicMacroTableDialog::CreateControls() {
 
     // Action buttons
     int abw = (cw - gap * 2) / 3;
-    btnDelete_ = CreateWindowExW(0, L"BUTTON", L"Xoá",
+    btnDelete_ = CreateWindowExW(0, L"BUTTON", S(StringId::BUTTON_DELETE),
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
         x, y, abw, btnH, hwnd_, reinterpret_cast<HMENU>(IDC_BTN_DELETE), hInstance_, nullptr);
-    btnImport_ = CreateWindowExW(0, L"BUTTON", L"Nhập file",
+    btnImport_ = CreateWindowExW(0, L"BUTTON", S(StringId::BUTTON_IMPORT_FILE),
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
         x + abw + gap, y, abw, btnH, hwnd_, reinterpret_cast<HMENU>(IDC_BTN_IMPORT), hInstance_, nullptr);
-    btnExport_ = CreateWindowExW(0, L"BUTTON", L"Xuất file",
+    btnExport_ = CreateWindowExW(0, L"BUTTON", S(StringId::BUTTON_EXPORT_FILE),
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
         x + (abw + gap) * 2, y, abw, btnH, hwnd_, reinterpret_cast<HMENU>(IDC_BTN_EXPORT), hInstance_, nullptr);
     y += btnH + gap * 2;
@@ -319,33 +321,13 @@ void ClassicMacroTableDialog::DeleteSelected() {
 void ClassicMacroTableDialog::ImportFromFile() {
     auto path = OpenFileDialog(hwnd_,
         L"Text Files (*.txt)\0*.txt\0All Files\0*.*\0",
-        L"Nhập bảng gõ tắt");
+        Localized(L"Nhập bảng gõ tắt", L"Import macro table"));
     if (path.empty()) return;
 
-    int choice = MessageBoxW(hwnd_,
-        L"Thay thế bảng hiện tại hay thêm vào?",
-        L"Nhập file",
-        MB_YESNOCANCEL | MB_ICONQUESTION);
-    if (choice == IDCANCEL) return;
+    const ImportMode mode = AskImportMode(hwnd_);
+    if (mode == ImportMode::Cancel) return;
 
-    std::ifstream file(path);
-    if (!file.is_open()) {
-        MessageBoxW(hwnd_, L"Không thể mở file.", L"Lỗi", MB_ICONERROR);
-        return;
-    }
-
-    if (choice == IDYES) macros_.clear();
-
-    ParseConfigLines(file, [&](const std::string& line) {
-        auto colonPos = line.find(':');
-        if (colonPos == std::string::npos || colonPos == 0) return;
-
-        std::wstring k = Utf8ToWide(line.substr(0, colonPos));
-        std::wstring v = Utf8ToWide(line.substr(colonPos + 1));
-        if (!k.empty() && !v.empty() && k.size() <= 32 && v.size() <= 20480) {
-            macros_[k] = v;
-        }
-    });
+    if (!ImportListFile(hwnd_, path, mode, macros_, ImportMacros)) return;
 
     PopulateList();
     SaveData();
@@ -354,21 +336,16 @@ void ClassicMacroTableDialog::ImportFromFile() {
 void ClassicMacroTableDialog::ExportToFile() {
     auto path = SaveFileDialog(hwnd_,
         L"Text Files (*.txt)\0*.txt\0",
-        L"Xuất bảng gõ tắt", L"txt");
+        Localized(L"Xuất bảng gõ tắt", L"Export macro table"), L"txt");
     if (path.empty()) return;
 
     std::ofstream file(path);
     if (!file.is_open()) {
-        MessageBoxW(hwnd_, L"Không thể tạo file.", L"Lỗi", MB_ICONERROR);
+        MessageBoxW(hwnd_, S(StringId::EXPORT_FILE_WRITE_FAILED), S(StringId::ERROR_TITLE), MB_ICONERROR);
         return;
     }
 
-    file << ";Compatible OpenKey Macro Data file*** version=1 ***\n";
-    std::vector<std::pair<std::wstring, std::wstring>> sorted(macros_.begin(), macros_.end());
-    std::sort(sorted.begin(), sorted.end());
-    for (auto& [k, v] : sorted) {
-        file << WideToUtf8(k) << ":" << WideToUtf8(v) << "\n";
-    }
+    file << ExportMacros(macros_);
 }
 
 // ════════════════════════════════════════════════════════════
@@ -487,7 +464,6 @@ LRESULT CALLBACK ClassicMacroTableDialog::WndProc(HWND hwnd, UINT msg, WPARAM wP
         case WM_DESTROY:
             self->theme_.Destroy();
             self->hwnd_ = nullptr;
-            PostQuitMessage(0);
             return 0;
     }
 

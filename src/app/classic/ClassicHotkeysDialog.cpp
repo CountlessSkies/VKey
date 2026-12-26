@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 #include "ClassicHotkeysDialog.h"
+#include "ClassicModal.h"
 
 #ifdef _WIN32
 
@@ -9,10 +10,12 @@
 #include "core/config/ConfigManager.h"
 #include "core/CrashLog.h"
 #include "core/Debug.h"
+#include "core/Strings.h"
 #include "app/helpers/AppHelpers.h"
 
 #include <windowsx.h>
 #include <exception>
+#include <iterator>
 #include <string>
 #include <unordered_map>
 
@@ -70,10 +73,10 @@ const std::unordered_map<uint32_t, const wchar_t*> kVkNames = {
     // Modifier-alone (no other mods + vk is itself a modifier)
     if (t.mods == 0 && !t.doubleTap && IsModifierKey(t.vk)) {
         switch (t.vk) {
-        case 0x11: return L"Ctrl (giữ-thả)";
-        case 0x12: return L"Alt (giữ-thả)";
-        case 0x10: return L"Shift (giữ-thả)";
-        case 0x5B: case 0x5C: return L"Win (giữ-thả)";
+        case 0x11: return std::wstring(L"Ctrl") + S(StringId::HOTKEY_MODIFIER_TAP);
+        case 0x12: return std::wstring(L"Alt") + S(StringId::HOTKEY_MODIFIER_TAP);
+        case 0x10: return std::wstring(L"Shift") + S(StringId::HOTKEY_MODIFIER_TAP);
+        case 0x5B: case 0x5C: return std::wstring(L"Win") + S(StringId::HOTKEY_MODIFIER_TAP);
         }
     }
 
@@ -109,7 +112,8 @@ const std::unordered_map<uint32_t, const wchar_t*> kVkNames = {
 // ── Section labels ──
 struct SectionMeta {
     Intent           intent;
-    const wchar_t*   title;
+    const wchar_t*   titleVi;
+    const wchar_t*   titleEn;
     UINT             idEnable;
     UINT             idList;
     UINT             idAdd;
@@ -118,13 +122,14 @@ struct SectionMeta {
 };
 
 constexpr SectionMeta kSectionMeta[4] = {
-    { Intent::CancelComposition, L"Hủy phiên đang gõ",
+    { Intent::CancelComposition, L"Hủy phiên đang gõ", L"Cancel composition",
       IDC_ENABLE_CANCEL, IDC_LIST_CANCEL, IDC_ADD_CANCEL, IDC_DEL_CANCEL, IDC_RESET_CANCEL },
-    { Intent::SkipMacro,         L"Bỏ qua gõ tắt",
+    { Intent::SkipMacro,         L"Bỏ qua gõ tắt", L"Skip macro",
       IDC_ENABLE_SKIP,   IDC_LIST_SKIP,   IDC_ADD_SKIP,   IDC_DEL_SKIP,   IDC_RESET_SKIP   },
-    { Intent::ToggleEnabled,     L"Tạm tắt bộ gõ",
+    { Intent::ToggleEnabled,     L"Tạm tắt bộ gõ", L"Temporarily disable IME",
       IDC_ENABLE_TOGGLE, IDC_LIST_TOGGLE, IDC_ADD_TOGGLE, IDC_DEL_TOGGLE, IDC_RESET_TOGGLE },
     { Intent::ToggleGameMode,    L"Bật / tắt chế độ game cho app đang mở",
+      L"Toggle game mode for current app",
       IDC_ENABLE_GAME,   IDC_LIST_GAME,   IDC_ADD_GAME,   IDC_DEL_GAME,   IDC_RESET_GAME   },
 };
 
@@ -138,13 +143,7 @@ bool ClassicHotkeysDialog::Show(HINSTANCE hInstance, HWND parent, bool forceLigh
     ClassicHotkeysDialog dlg;
     if (!dlg.Init(hInstance, parent, forceLightTheme)) return false;
 
-    MSG msg{};
-    while (GetMessageW(&msg, nullptr, 0, 0)) {
-        if (!IsDialogMessageW(dlg.hwnd_, &msg)) {
-            TranslateMessage(&msg);
-            DispatchMessageW(&msg);
-        }
-    }
+    RunModalLoop(dlg.hwnd_, parent);
     return dlg.modified_;
 }
 
@@ -173,7 +172,7 @@ bool ClassicHotkeysDialog::Init(HINSTANCE hInstance, HWND parent, bool forceLigh
     RegisterClassExW(&wc);
 
     const DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU;
-    hwnd_ = CreateWindowExW(0, kClassName, L"Cấu hình phím tắt",
+    hwnd_ = CreateWindowExW(0, kClassName, Localized(L"Cấu hình phím tắt", L"Hotkeys"),
         style, CW_USEDEFAULT, CW_USEDEFAULT, 400, 300,
         parent, nullptr, hInstance, this);
     if (!hwnd_) return false;
@@ -216,22 +215,24 @@ void ClassicHotkeysDialog::CreateControls() {
     const int deleteW  = Dpi(kDeleteW);
     const int resetW   = Dpi(kResetW);
     const int btnGap   = Dpi(6);
-    const int contentW = Dpi(kWidth) - pad * 2;
+    const int columnW  = Dpi(kColumnW);
 
-    int y = pad;
-    for (const auto& meta : kSectionMeta) {
+    for (int i = 0; i < static_cast<int>(std::size(kSectionMeta)); ++i) {
+        const SectionMeta& meta = kSectionMeta[i];
         SectionUI& s = sections_[IntentToIndex(meta.intent)];
+        const int x = pad + (i % kColumns) * (columnW + Dpi(kColumnGap));
+        const int y = pad + (i / kColumns) * (sectionH + gap);
 
         // Header label (left) — section title
-        s.label = CreateWindowExW(0, L"STATIC", meta.title,
+        s.label = CreateWindowExW(0, L"STATIC", Localized(meta.titleVi, meta.titleEn),
             WS_CHILD | WS_VISIBLE | SS_LEFT,
-            pad, y, contentW - checkW - Dpi(8), headerH,
+            x, y, columnW - checkW - Dpi(8), headerH,
             hwnd_, nullptr, hInstance_, nullptr);
 
         // Enable checkbox (right)
-        s.enable = CreateWindowExW(0, L"BUTTON", L"Bật",
+        s.enable = CreateWindowExW(0, L"BUTTON", Localized(L"Bật", L"On"),
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
-            pad + contentW - checkW, y, checkW, headerH,
+            x + columnW - checkW, y, checkW, headerH,
             hwnd_, reinterpret_cast<HMENU>(static_cast<UINT_PTR>(meta.idEnable)),
             hInstance_, nullptr);
 
@@ -241,49 +242,47 @@ void ClassicHotkeysDialog::CreateControls() {
         s.listView = CreateWindowExW(WS_EX_CLIENTEDGE, WC_LISTVIEWW, L"",
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | LVS_REPORT | LVS_SINGLESEL
                 | LVS_SHOWSELALWAYS | LVS_NOCOLUMNHEADER,
-            pad, listY, contentW, listH,
+            x, listY, columnW, listH,
             hwnd_, reinterpret_cast<HMENU>(static_cast<UINT_PTR>(meta.idList)),
             hInstance_, nullptr);
         ListView_SetExtendedListViewStyle(s.listView, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
         LVCOLUMNW col{};
         col.mask = LVCF_TEXT | LVCF_WIDTH;
         col.pszText = const_cast<wchar_t*>(L"");
-        col.cx = contentW - Dpi(24);  // leave space for scrollbar
+        col.cx = columnW - Dpi(24);  // leave space for scrollbar
         ListView_InsertColumn(s.listView, 0, &col);
 
         const int btnY = listY + listH + Dpi(6);
 
         // Buttons row: [+ Thêm] [Xóa] [Mặc định]
-        int bx = pad;
-        s.btnAdd = CreateWindowExW(0, L"BUTTON", L"+ Thêm",
+        int bx = x;
+        s.btnAdd = CreateWindowExW(0, L"BUTTON", Localized(L"+ Thêm", L"+ Add"),
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
             bx, btnY, addW, btnH,
             hwnd_, reinterpret_cast<HMENU>(static_cast<UINT_PTR>(meta.idAdd)),
             hInstance_, nullptr);
         bx += addW + btnGap;
 
-        s.btnDelete = CreateWindowExW(0, L"BUTTON", L"Xóa",
+        s.btnDelete = CreateWindowExW(0, L"BUTTON", S(StringId::BUTTON_DELETE),
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
             bx, btnY, deleteW, btnH,
             hwnd_, reinterpret_cast<HMENU>(static_cast<UINT_PTR>(meta.idDelete)),
             hInstance_, nullptr);
         bx += deleteW + btnGap;
 
-        s.btnReset = CreateWindowExW(0, L"BUTTON", L"Mặc định",
+        s.btnReset = CreateWindowExW(0, L"BUTTON", S(StringId::OPTION_DEFAULT),
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
             bx, btnY, resetW, btnH,
             hwnd_, reinterpret_cast<HMENU>(static_cast<UINT_PTR>(meta.idReset)),
             hInstance_, nullptr);
-
-        y += sectionH + gap;
     }
 
     // Footer — Close button right-aligned
     const int closeW = Dpi(kCloseW);
     const int closeY = Dpi(kHeight) - pad - btnH;
-    btnClose_ = CreateWindowExW(0, L"BUTTON", L"Đóng",
+    btnClose_ = CreateWindowExW(0, L"BUTTON", S(StringId::BUTTON_CLOSE),
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON | BS_DEFPUSHBUTTON,
-        pad + contentW - closeW, closeY, closeW, btnH,
+        Dpi(kWidth) - pad - closeW, closeY, closeW, btnH,
         hwnd_, reinterpret_cast<HMENU>(static_cast<UINT_PTR>(IDC_BTN_CLOSE_HK)),
         hInstance_, nullptr);
 }
@@ -470,6 +469,7 @@ LRESULT CALLBACK ClassicHotkeysDialog::WndProc(HWND hwnd, UINT msg, WPARAM wPara
         case IDC_RESET_CANCEL: self->OnResetClicked(Intent::CancelComposition); return 0;
         case IDC_RESET_SKIP:   self->OnResetClicked(Intent::SkipMacro);         return 0;
         case IDC_RESET_TOGGLE: self->OnResetClicked(Intent::ToggleEnabled);     return 0;
+        case IDC_RESET_GAME:   self->OnResetClicked(Intent::ToggleGameMode);    return 0;
         case IDC_BTN_CLOSE_HK: self->OnCloseClicked(); return 0;
         }
         break;
@@ -542,7 +542,6 @@ LRESULT CALLBACK ClassicHotkeysDialog::WndProc(HWND hwnd, UINT msg, WPARAM wPara
     case WM_DESTROY:
         self->theme_.Destroy();
         self->hwnd_ = nullptr;
-        PostQuitMessage(0);
         return 0;
     }
     return DefWindowProcW(hwnd, msg, wParam, lParam);

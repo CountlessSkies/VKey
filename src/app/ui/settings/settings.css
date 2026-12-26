@@ -544,6 +544,12 @@
     -webkit-appearance: none;
 }
 
+/* Same width for the two startup dropdowns so the stacked rows line up (#286) */
+#startup-mode,
+#startup-delay {
+    width: 108px;
+}
+
 /* Soft filled action button */
 .btn-action {
     padding: 4px 11px;
@@ -819,6 +825,9 @@
     height: 15px;
     border-radius: 50%;
     position: static !important;
+    /* Without this the icon sits at the top of rows taller than itself
+       (rows with a dropdown), while the label is centred. */
+    vertical-align: middle;
 }
 
 .btn-info {

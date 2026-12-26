@@ -115,6 +115,7 @@ SciterSubDialog::SciterSubDialog(const SubDialogConfig& config)
         if (body.is_valid()) {
             body.set_attribute("class", DarkModeHelper::BuildBodyClasses(dark).c_str());
         }
+        SciterHelper::ApplyUiColorsFromConfig(hwnd, dark);
 
         int cornerPreference = DwmConstants::DWMWCP_ROUND;
         DwmSetWindowAttribute(hwnd, DwmConstants::DWMWA_WINDOW_CORNER_PREFERENCE,
@@ -259,6 +260,7 @@ SciterSubDialog::~SciterSubDialog() {
 
 void SciterSubDialog::setPinned(bool pinned) {
     config_.topmost = pinned;
+    NEXTKEY_LOG(L"[Pin] %s: user toggled, pinned=%d", config_.windowTitle, pinned ? 1 : 0);
     syncParentPin();
 }
 
@@ -358,6 +360,12 @@ LRESULT CALLBACK SciterSubDialog::SubclassProc(
         s_instance->requestFitToContent();
     }
 
+    if (msg == WM_WINDOWPOSCHANGED && s_instance) {
+        SciterHelper::LogTopmostChange(hwnd, s_instance->config_.windowTitle,
+                                       s_instance->config_.topmost,
+                                       s_instance->lastLoggedTopmost_);
+    }
+
     if (msg == WM_CLOSE) {
         RemovePropW(hwnd, VKEY_SUBDIALOG_PARENT_PROP);
         if (s_instance) {
@@ -398,6 +406,7 @@ LRESULT CALLBACK SciterSubDialog::SubclassProc(
                 if (body.is_valid()) {
                     body.set_attribute("class", DarkModeHelper::BuildBodyClasses(dark).c_str());
                 }
+                SciterHelper::ApplyUiColorsFromConfig(hwnd, dark);
 
                 // Update container background opacity for new theme
                 if (s_instance->config_.applyBackgroundOpacity) {

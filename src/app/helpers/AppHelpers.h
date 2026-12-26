@@ -9,11 +9,13 @@
 #ifdef _WIN32
 #include "core/ipc/SharedConstants.h"
 #endif
+#include <algorithm>
 #include <cwctype>
 #include <istream>
 #include <iterator>
 #include <optional>
 #include <string>
+#include <string_view>
 
 #ifndef _WIN32
 // Stub for non-Windows builds (Linux tests)
@@ -131,6 +133,13 @@ inline void ParseConfigLines(std::istream& input, Handler handler) {
     }
 }
 
+/// No name or key the user can type holds a control character, but a line of another
+/// kind of file often does (tabs, the NULs of UTF-16 without a BOM).
+[[nodiscard]] inline bool HasControlChar(std::string_view utf8) noexcept {
+    return std::any_of(utf8.begin(), utf8.end(),
+                       [](char ch) { return static_cast<unsigned char>(ch) < 0x20; });
+}
+
 #ifdef _WIN32
 /// Get the focused child window within a foreground top-level HWND.
 /// Uses AttachThreadInput for cross-thread queries — SLOW, avoid per-keystroke.
@@ -222,8 +231,9 @@ inline void HandoffFocusToOwner(HWND ownerHwnd) noexcept {
     }
     const int sx = mi.rcWork.right - mi.rcWork.left;
     const int sy = mi.rcWork.bottom - mi.rcWork.top;
-    return { mi.rcWork.left + (sx - width) / 2,
-             mi.rcWork.top + (sy - height) / 2 };
+    // A window larger than the work area must keep its title bar reachable.
+    return { mi.rcWork.left + (std::max)(0, (sx - width) / 2),
+             mi.rcWork.top + (std::max)(0, (sy - height) / 2) };
 }
 #endif
 

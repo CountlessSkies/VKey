@@ -29,6 +29,7 @@ using SendMessageTimeoutWFn = LRESULT (WINAPI*)(HWND, UINT, WPARAM, LPARAM,
                                                 UINT, UINT, PDWORD_PTR);
 using SleepFn              = void (WINAPI*)(DWORD);
 using NativePrefixLayoutFn = HKL (*)() noexcept;
+using MapVirtualKeyExWFn = decltype(&::MapVirtualKeyExW);
 using ToUnicodeExFn        = decltype(&::ToUnicodeEx);
 // Sprint 2 D5: synth-counter callback. Fires from TrackedSendInput
 // pre-SendInput (positive delta = events about to dispatch) and on
@@ -55,6 +56,7 @@ extern SynthCounterFn        g_synthCounterCallback;  // null = disabled
 extern SynthEventsDispatchedFn g_synthEventsDispatchedCallback;  // null = disabled
 extern SynthEventsRollbackFn   g_synthEventsRollbackCallback;    // null = disabled
 extern NativePrefixLayoutFn  g_nativePrefixLayout;
+extern MapVirtualKeyExWFn    g_mapVirtualKeyEx;
 extern ToUnicodeExFn         g_toUnicodeEx;
 
 // GetAsyncKeyState still reports the preceding state inside an LL callback.
@@ -93,6 +95,12 @@ private:
 [[nodiscard]] SuggestionDismissalPlan PrepareSuggestionDismissal(
     SuggestionDismissalPolicy policy, std::size_t bsCount,
     std::wstring_view text, bool suggestKeepChars) noexcept;
+
+/// Invalidates the cached foreground/focus thread used for Excel native-prefix layout lookup.
+void InvalidateNativePrefixFocusCache() noexcept;
+
+/// Clears the thread-local native-prefix layout cache between unit tests.
+void ResetNativePrefixCacheForTesting() noexcept;
 
 // Wrapper around g_sendInput with partial-send detection. Returns true
 // iff all events delivered; false on partial (renderer drop case —
@@ -133,7 +141,19 @@ struct HeldModifiers {
 };
 
 [[nodiscard]] constexpr bool IsExtendedKey(WORD vk) noexcept {
-    return vk == VK_RCONTROL || vk == VK_RMENU || vk == VK_LWIN || vk == VK_RWIN;
+    switch (vk) {
+        case VK_RCONTROL: case VK_RMENU: case VK_LWIN: case VK_RWIN:
+        // Without the flag these are the numpad's copies of the keys. With
+        // NumLock on and Shift held, Windows reads those as "Shift+numpad
+        // digit" and drops the Shift, so a re-injected Shift+Left moved the
+        // caret without selecting anything.
+        case VK_LEFT: case VK_UP: case VK_RIGHT: case VK_DOWN:
+        case VK_HOME: case VK_END: case VK_PRIOR: case VK_NEXT:
+        case VK_INSERT: case VK_DELETE:
+            return true;
+        default:
+            return false;
+    }
 }
 
 [[nodiscard]] inline INPUT MakeKeyEvent(WORD vk, bool keyup, WORD scan = 0) noexcept {

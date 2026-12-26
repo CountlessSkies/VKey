@@ -53,6 +53,8 @@ private:
     // -- Settings I/O --
     void LoadSettings();
     void SaveSettings();
+    void RefreshFieldsEditedElsewhere();
+    void FlushPendingEdits();
     void SyncToSharedState();
     void SaveToToml();
     void PopulateControls();
@@ -89,6 +91,7 @@ private:
     HWND CreateBtn(const wchar_t* text, int x, int y, int w, int h, UINT id, bool isPrimary = false);
     void SetupTooltips();
     void ThemeTooltip();
+    void SetGroupTitle(const wchar_t* text);
     void SetFontOnAllChildren();
     static BOOL CALLBACK SetFontProc(HWND hwnd, LPARAM lParam);
     int Dpi(int value) const noexcept;
@@ -97,7 +100,7 @@ private:
 
     // -- Layout constants (pixels at 96 DPI, scaled by Dpi()) --
     // All values are multiples of 4 for consistent visual rhythm
-    static constexpr int kAdvancedWidth  = 490;
+    static constexpr int kAdvancedWidth  = 512;
     // Must clear the tallest tab column (tab 0 / column 1) plus the "Báo cáo lỗi"
     // link, which is anchored to the tab control's bottom edge — one row too short
     // and the link lands on top of the last button.
@@ -108,7 +111,10 @@ private:
     static constexpr int kButtonHeight  = 32;
     static constexpr int kRowGap        = 5;
     static constexpr int kSectionGap    = 8;
-    static constexpr int kLabelHeight   = 16;
+    // The 10pt body font has an ~18-unit cell at every scale; a shorter label
+    // clips the descenders of "g" and "y" (#266).
+    static constexpr int kLabelHeight   = 20;
+    static constexpr int kLabelGap      = 1;
     static constexpr int kTabHeight     = 28;
 
     // -- State --
